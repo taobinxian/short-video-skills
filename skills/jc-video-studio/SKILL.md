@@ -1,6 +1,6 @@
 ---
 name: jc-video-studio
-description: 为「JC聊AI」制作或微调 9:16 短视频口播、动态信息图、数字人混剪和双尺寸封面；适用于抖音、视频号、小红书。 Build or revise vertical narrated shorts, talking-head composites, and covers from a scene plan.
+description: 为「JC聊AI」制作或微调 9:16 短视频成片与双尺寸封面（适用抖音、视频号、小红书），内置获客型短视频 30fps 纪实动态交互、去 PPT 化视听标准、豆包 2.0 去 AI 腔叙事配音规范、安全区与双码率增量出片标准。 Build or revise vertical narrated shorts, documentary/UI composites, talking-head composites, and covers.
 ---
 
 # JC聊AI 短视频工作台
@@ -42,6 +42,19 @@ description: 为「JC聊AI」制作或微调 9:16 短视频口播、动态信息
 | 即梦 OmniHuman “omnihuman” | “VOLC_OMNIHUMAN_ACCESS_KEY”、 “VOLC_OMNIHUMAN_SECRET_KEY” |
 | 可灵 “keling” | “KLING_ACCESS_KEY”、 “KLING_SECRET_KEY” |
 | HeyGen “heygen” | “HEYGEN_API_KEY” |
+
+## 2.5 视听质感、配音与出片硬标准（去 PPT 感 & 去 AI 句尾重读）
+
+1. **画面去 PPT 化与质感一致（1080×1920 @ 30fps）**：
+   - **0 秒即高反差主体画面**：禁止静态文字卡片/PPT 风格开场；优先「真人/数字人首尾出镜建立获客 IP 信任 + 中段动态产品交互」；无出镜底片时，采用统一色调 35mm 纪实推拉运镜（Ken Burns）+ 30fps 高保真动态手机/界面交互演示替代文字要点卡。
+   - **画面贴合事实与素材一致**：开场与关键证据画面必须与文案事实严丝合缝（如讲“抄满两大本错题”须呈现贴满索引贴、密密麻麻算式草图的厚本，禁空纸孤零零双红叉）；画质模糊或构图杂乱的低质随手拍不得硬塞进精修镜头拉低整体质感；AI 生成纪实图**严禁在角标中误标「实拍」**，并通过浅景深或数学算式/几何线框规避清晰 AI 乱码汉字。
+   - **字幕与安全区硬线**：顶部留白 ≥ 150px、右侧互动区留白 ≥ 125px、底部留白 ≥ 320px；字幕叠层必须用严格半开区间 `gte(t,st)*lt(t,en)` 杜绝切换瞬间叠字重影；浅色/白纸画面必须加高对比暗色半透明字幕胶囊（2 行内不劈词）。
+2. **配音去 AI 句尾重读铁律**：
+   - **引擎选型**：优先使用 **豆包 2.0 语义叙事引擎**（`seed-tts-2.0` 原生叙事男声如 `zh_male_m191_uranus_bigtts`，或基于带情绪底音训练的 `seed-icl-2.0` 整段连贯叙事）；**严禁使用 MegaTTS 1.0 + `emotion=excited` + 大量感叹号 `！` 拆碎短句硬拉情绪**（必产生“每句最后一个字重音强调”的机械 AI 腔）。
+   - **顺序与声学规范**：严格遵循 `定稿裁字（60–75s）→ 锁配音精确时长并快速听审 → 按配音毫秒级对齐画面与字幕 → BGM 混音（-16 LUFS，配乐约 0.075，首尾淡入淡出）`。
+3. **增量返修与双版本交付**：
+   - 局部改稿或换图只重渲受影响的幕并直接流拷贝拼接，自动返修最多 1 轮且只拦 P0 硬伤（错字、严重穿帮、叠字重影、隐私泄露）；
+   - 同步输出 **≤ 15 MB 飞书/IM 速览版**（`crf 23–24, maxrate 1650k, +faststart`，保证一次传通）与 **高码率平台发布母片**（`crf 18–20`，供抖音/视频号/小红书上传抗二次压缩）。
 
 ## 3. 准备项目配置
 

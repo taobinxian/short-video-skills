@@ -1,0 +1,85 @@
+---
+name: jc-video-studio
+description: 为「JC聊AI」制作或微调 9:16 短视频口播、动态信息图、数字人混剪和双尺寸封面；适用于抖音、视频号、小红书。 Build or revise vertical narrated shorts, talking-head composites, and covers from a scene plan.
+---
+
+# JC聊AI 短视频工作台
+
+> **强制前置门禁与时效约束（含已有工程增量重配与改画面）**：每次进入语音合成（Edge/火山/MiniMax/声音克隆）、视觉改版或 MP4 成片渲染前，**必须先读取并执行 `eval-prompt-loop` 技能**，在当前会话内 30 秒内完成精简 2 轮 Rubric 评分（钩子与节奏、视觉呈现与非 PPT 信息量、配音气口与音画同步、合规脱敏），低于 4/5 的维度先修订分镜或文案再渲染，并在交付时附 3 行评分摘要。同时严格控制产出耗时：返修仅重渲受影响的幕并做增量拼接（禁全量重复渲染），自动返修最多 1 轮且只修 P0 硬伤，直出体积控制在 15 MB 以内确保 IM 一次传通，单次产出控制在 3–5 分钟内。
+
+适用于 Antigravity、Codex 和 Claude Code。命令从本技能目录执行，项目素材可以放在任意工作目录。需要 Python 3.11+、Playwright Chromium、含 libx264/AAC 的 FFmpeg 和 ffprobe。默认网络配音使用 uvx。缺 Playwright 时用当前 Python 环境运行 “python3 -m pip install playwright” 和 “python3 -m playwright install chromium”。
+
+## 1. 定题，写给人听
+
+- **默认联动 `eval-prompt-loop` 评测闭环（发配音与渲染前必过）**：每次生成口播短视频、配音/语音（TTS）或分镜方案时，先自动拉起 `eval-prompt-loop` 技能对口播稿、停顿气口、幕序约束（先锁口播与停顿、再配音定轴、最后对齐信息图/B-Roll 动效，严禁倒置导致音画错位）和平台合规做 Rubric 打分与提示词补齐，确认短板维度修正后再调用配音和视频渲染。
+
+- **work ·《JC 的 AI 工作实录》**。讲一线真实跑通的 AI 工作法、节省的重复劳动和具体限制。用实际流程、公开数据或经过人工脱敏确认的材料支持结论。
+- **family ·《JC 的 AI 养娃实录》**。讲家庭里哪一步费劲、家长做了什么、孩子怎么参与。孩子一律用大宝、二宝等代称。正脸、真名、校名、班级、住址、可定位背景以及作业上的身份信息都要排除。
+- S0 密钥、口令、服务器真实地址一律禁读、禁写、禁传。S1 主业材料只有在本人确认脱敏后才可跨流使用。检查口播、字幕、卡片、素材、界面截屏和视频每个画面。将脱敏做在选择素材时，上传云端前再次检查。
+- 钩子用一句真实发生的麻烦切入。接着给一个旧做法与新做法的对比、一组具体步骤、一条可证实的数字或结论。最后留一句可复述的话或一个今晚能做的小动作。用第一人称、短句和生活里的动词，读出声后删掉自我介绍式铺垫、营销腔和空泛结论。单幕只说一个意思。没有实测依据就不写省时比例或准确率。
+- 面向平台的布置以模板安全区为准。数字人或真人素材提前把人脸放在中间偏上，留出左下角信息卡、底部字幕和右侧平台按钮的位置。
+
+## 2. 选择制作档位与配音
+
+| 档位 | 做法 |
+|---|---|
+| 零成本信息图 | 全程用动态信息图，选填本人授权的本地照片作为头像。缺头像时开场显示 JC 徽章。默认用免费 Edge 在线配音，也可直接提供本地录音。 |
+| 数字人混剪 | 首尾分镜提供本地 MP4 的 “clipPath”，中间继续用信息图。视频会中心裁切或放大到竖屏，过长截断，过短以最后一帧补齐。透明包装保留角标、进度、左下信息卡和字幕。成片统一使用项目旁白，素材的原始声音可导出成 “audioPath” 配音以保留口型对齐。 |
+
+配音通过根节点或每幕的 “tts.provider” 选择。密码和令牌通过当前进程环境注入，可从本地密钥管理器加载。脚本和项目 JSON 中只放配置名和素材路径。
+
+| 服务 | 配置 |
+|---|---|
+| “edge” | 默认 “zh-CN-YunxiNeural”。“tts.voice” 可覆盖，“tts.rate” 如 “+5%” 或 “0%”。调用 “uvx --from edge-tts edge-tts”，将脱敏后的口播发送到 Edge。 |
+| “volcengine” | 设置 “VOLC_TTS_APPID”、 “VOLC_TTS_TOKEN”、 “VOLC_TTS_CLUSTER”、 “VOLC_TTS_VOICE_TYPE”。使用开通对应集群的应用和已授权的声音复刻音色，走火山 TTS v1。 |
+| “minimax” | 设置 “MINIMAX_API_KEY”、 “MINIMAX_GROUP_ID”、 “MINIMAX_VOICE_ID”。默认中国区，国际账户另设 “MINIMAX_REGION=global”。填入已授权的复刻音色 ID。 |
+| “custom_audio” | 每幕填本地 “audioPath”。统一进行保守静音清理、去低频冲击、15 ms 淡入淡出、增益平滑与峰值限幅。对已对口型的素材，检查清理后的旁白和视频是否同步，必要时用 “clipStart” 微调。 |
+
+外部数字人生成由服务方完成后，填 “clipPath” 即可混剪。若 Agent 通过自带连接器生成，使用 “scripts/digital_human_provider.py” 的 “generate_clip(ClipRequest, adapter=…)”。适配器接收本幕时长、可选头像与配音路径、服务凭证，返回已落盘的视频路径。数字人接口负责统一状态、凭证校验和视频探测，云端任务提交与轮询由接入的适配器实现。只有 “clipProvider” 时，构建器会返回缺失变量或需要接入适配器的中文提示。
+
+| 数字人服务 | 凭证变量 |
+|---|---|
+| 即梦 OmniHuman “omnihuman” | “VOLC_OMNIHUMAN_ACCESS_KEY”、 “VOLC_OMNIHUMAN_SECRET_KEY” |
+| 可灵 “keling” | “KLING_ACCESS_KEY”、 “KLING_SECRET_KEY” |
+| HeyGen “heygen” | “HEYGEN_API_KEY” |
+
+## 3. 准备项目配置
+
+从 [EP01 样例](examples/sample_family_ep01.json) 复制项目。素材的相对路径以项目 JSON 所在目录为基准。根节点填写 “theme”、“episode”、“cover” 和 “scenes”。封面用 “cover.title” 和可选 “cover.subtitle”、“cover.avatarPath”，标题可用换行符安排节奏。“avatarPath” 也可写在根节点或某幕。
+
+每幕至少填写唯一 “id”、“layout”、“title” 和口播 “text”。屏幕字幕默认等于 “text”，可用 “subtitle” 微调字词。字幕按标点切分，每行最多 14 字，每屏最多两行，按配音时长分配。选填 “subtitleLeadSec” 延后字幕出现，“qaFrac” 指定抽帧在幕内的比例。字幕时间是按文本权重估算的，精细对口型时应回看成片。可用 “gapSec” 和 “tailSec” 调整幕间停顿和收尾留白。
+
+| “layout” | 必填和选填字段 |
+|---|---|
+| “hook” | “detail” 痛点副标题，选填 “avatarPath” |
+| “compare” | “items” 两项，按旧做法、新做法排列 |
+| “steps” | “items” 三至四项 |
+| “stat” | “value” 核心短数字或结论，“items” 两至三项解释 |
+| “checklist” | “items” 两至五项，选填 “tag” 短标签 |
+| “cta” | “detail” 温和的收藏、关注或上手提示 |
+
+“items” 每项包含短 “label” 和可选 “text”。混剪时可通过 “subtitleNote” 设置左下信息卡的短备注，通过 “clipStart” 从素材指定秒数开始。优先用短标题和短标签，卡片填入最能复述的信息。
+
+## 4. 构建和修改
+
+预检时在下面命令后加 “--dry-run”。它解析项目与路径并输出 JSON 计划，不写文件，也不调用语音或启动浏览器。正式构建会输出每幕配音与时间轴、H.264/AAC +faststart 成片、每幕一张成片抽帧和两张封面。
+
+~~~sh
+python3 scripts/build_short_video.py \
+  --project-json examples/sample_family_ep01.json \
+  --out-mp4 /tmp/jc-ep01/sample_ep01.mp4 \
+  --work-dir /tmp/jc-ep01/work \
+  --qa-dir /tmp/jc-ep01/qa \
+  --cover-dir /tmp/jc-ep01/covers
+~~~
+
+“--rate” 可覆盖项目默认配音语速。“--fps” 默认 20，“--crf” 默认 21。“--bgm” 接收本地有授权的音乐，配合 “--bgm-volume” 使用，默认 0.08。配乐自动循环至旁白结束。可加 “--verify-asr”，通过 “uv run --with mlx-whisper” 使用已缓存的 “mlx-community/whisper-large-v3-turbo” 逐幕回听，输出 “work/asr_qa.json”。需事先缓存 Python 3.12、mlx-whisper 及模型。可按需设置 “JC_ASR_PYTHON” 或 “JC_ASR_MODEL”。ASR 报告列出识别差异，中文繁简、数字和专名差异由审稿人判断。
+
+根据用户反馈修改项目 JSON，再执行同一条构建命令并加 “--reuse-audio-dir /tmp/jc-ep01/work/audio”。保留旧目录中生成的 WAV 与同名 JSON。更换标题、卡片、字幕、头像、封面或配乐会命中经过校验的配音缓存；修改口播、音色或本地录音只重做受影响的幕。检查输出 JSON 中的 “reusedAudio”。
+
+## 5. 独立看图与交付
+
+1. 构建后核对尺寸、时长、编码、QA 文件数量和封面规格。必须委派一个有看图能力的只读子 Agent 打开每张 “qa_<scene_id>.jpg” 和两张封面，按帧和具体区域报告问题。给它绝对路径和验收条件，禁止它改文件或重新渲染。当前 Agent 平台缺少独立看图子 Agent 时，由主协调者委派，状态标记为“待独立视觉验收”。
+2. 逐张检查字是否可读、字幕是否完整且不压卡片、顶部至少空 150px、右侧至少空 125px、底部至少空 320px、对比强度、双封面裁切、混剪里的脸和信息卡是否相互遮挡，以及是否出现敏感信息。听首字、幕间、尾字、配乐音量和混剪口型。验收有问题时，按反馈修改并重新提交受影响的 QA 帧和封面。
+3. 交付 MP4、每张 QA 帧、9:16 封面（1080×1920）、3:4 封面（1080×1440）和构建摘要。附上时长、编码、实际视觉验收状态，做过 ASR 时另附报告路径。
+

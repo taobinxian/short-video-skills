@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JC聊AI · 封面工作台</title>
+<style>
+  :root {
+    --ink: #1F2937;
+    --muted: #50554e;
+    --paper: #FAF6EE;
+    --accent: #1E6B52;
+    --second: #D97706;
+    --line: #dcd0b9;
+  }
+  * { box-sizing: border-box; }
+  html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; }
+  body {
+    font-family: "PingFang SC", "Hiragino Sans GB", "Heiti SC", sans-serif;
+    color: var(--ink);
+    background: radial-gradient(ellipse at 17% 10%, #ecdec798, transparent 58%),
+                repeating-linear-gradient(0deg, #765e3610 0 1px, transparent 1px 7px), var(--paper);
+  }
+  body.work {
+    --ink: #f4f7ff;
+    --muted: #c2cde3;
+    --paper: #0B1020;
+    --accent: #38BDF8;
+    --second: #F59E0B;
+    --line: #315974;
+    background: radial-gradient(ellipse at 12% 16%, #143650, transparent 58%),
+                linear-gradient(#8ec1ff14 1px, transparent 1px),
+                linear-gradient(90deg, #8ec1ff14 1px, transparent 1px), var(--paper);
+    background-size: auto, 54px 54px, 54px 54px, auto;
+  }
+  .inset {
+    position: absolute; top: 13%; bottom: 18%; left: 76px; right: 132px;
+    display: flex; flex-direction: column; border-top: 2px solid var(--line);
+    border-bottom: 2px solid var(--line); justify-content: center; gap: 42px;
+  }
+  .head { display: flex; align-items: center; gap: 22px; min-height: 42px; }
+  .badge { color: var(--accent); font-size: 34px; font-weight: 700; overflow-wrap: anywhere; }
+  .head img { width: 92px; height: 92px; object-fit: cover; border-radius: 50%; }
+  h1, p { margin: 0; overflow-wrap: anywhere; }
+  h1 { font-size: 114px; letter-spacing: -.05em; line-height: 1.12; font-weight: 850; white-space: pre-line; }
+  .rule { width: 95px; height: 8px; border-radius: 5px; background: var(--second); flex-shrink: 0; }
+  p { font-size: 51px; line-height: 1.32; color: var(--muted); }
+  @media (max-height: 1500px) {
+    .inset { gap: 31px; }
+    h1 { font-size: 103px; }
+    p { font-size: 43px; }
+    .head img { width: 76px; height: 76px; }
+  }
+</style>
+</head>
+<body>
+<main class="inset">
+  <div class="head"><div class="badge"></div></div>
+  <h1></h1>
+  <div class="rule"></div>
+  <p></p>
+</main>
+<script>
+  window.renderCover = function (options) {
+    document.body.className = options.theme;
+    const header = document.querySelector(".head");
+    header.querySelector("img")?.remove();
+    if (options.avatar) {
+      const image = document.createElement("img");
+      image.alt = "";
+      image.src = options.avatar;
+      header.prepend(image);
+    }
+    document.querySelector(".badge").textContent = options.badge;
+    document.querySelector("h1").textContent = options.title;
+    const subtitle = document.querySelector("p");
+    subtitle.textContent = options.subtitle;
+    subtitle.hidden = !options.subtitle;
+  };
+</script>
+</body>
+</html>
+

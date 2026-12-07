@@ -1,0 +1,284 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>JC聊AI · 竖屏工作台</title>
+<style>
+  :root {
+    --ink: #1F2937;
+    --muted: #4f5a53;
+    --paper: #FAF6EE;
+    --card: #fffdf7;
+    --line: #e2d9c9;
+    --accent: #1E6B52;
+    --second: #D97706;
+    --bad: #9c362d;
+    --bad-bg: #fff4ef;
+    --good-bg: #eef7ef;
+    --mark: #eee6d8;
+    --progress: 0;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; width: 1080px; height: 1920px; overflow: hidden; }
+  body {
+    color: var(--ink);
+    font-family: "PingFang SC", "Hiragino Sans GB", "Heiti SC", sans-serif;
+    background: radial-gradient(ellipse at 7% 9%, #ede0ca75, transparent 45%),
+                repeating-linear-gradient(0deg, #73532d0b 0 1px, transparent 1px 7px), var(--paper);
+  }
+  body.work {
+    --ink: #f4f7ff;
+    --muted: #c2cde3;
+    --paper: #0B1020;
+    --card: #151e32;
+    --line: #293a54;
+    --accent: #38BDF8;
+    --second: #F59E0B;
+    --bad: #ffada5;
+    --bad-bg: #35232e;
+    --good-bg: #142f28;
+    --mark: #223249;
+    background: radial-gradient(ellipse at 7% 2%, #16405c80, transparent 43%),
+                linear-gradient(#8ec1ff11 1px, transparent 1px),
+                linear-gradient(90deg, #8ec1ff11 1px, transparent 1px), var(--paper);
+    background-size: auto, 48px 48px, 48px 48px, auto;
+  }
+  body.overlay { background: transparent; }
+  .safe { position: absolute; left: 64px; right: 132px; }
+  .header { top: 160px; }
+  .track { height: 5px; background: var(--line); border-radius: 5px; overflow: hidden; }
+  .track span { display: block; height: 100%; background: var(--accent); transform: scaleX(var(--progress)); transform-origin: left; }
+  .header-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; margin-top: 25px; }
+  .badge, .chip {
+    display: inline-flex; align-items: center; gap: 13px; border-radius: 100px;
+    width: max-content; max-width: 100%; background: var(--card); border: 2px solid var(--line);
+    color: var(--accent); padding: 11px 20px; font-weight: 650; font-size: 30px;
+    overflow-wrap: anywhere;
+  }
+  .badge::before { content: ""; flex: none; width: 11px; height: 11px; border-radius: 50%; background: var(--second); }
+  .presenter { display: flex; align-items: center; gap: 14px; flex: none; }
+  .avatar { display: grid; place-items: center; flex: none; border-radius: 50%; background: var(--accent); color: var(--paper); overflow: hidden; font-weight: 800; }
+  .avatar img { display: block; width: 100%; height: 100%; object-fit: cover; border-radius: inherit; }
+  .avatar.small { width: 56px; height: 56px; font-size: 22px; }
+  .wave { display: flex; height: 24px; align-items: center; gap: 4px; }
+  .wave span { width: 4px; height: 22px; background: var(--accent); border-radius: 3px; }
+  .content {
+    top: 296px; bottom: 495px; display: flex; flex-direction: column;
+    justify-content: center; gap: 33px;
+  }
+  .content > * { flex: none; }
+  .content[hidden], .subtitle[hidden], .presenter[hidden], .overlay-card[hidden] { display: none; }
+  h1, h2, p { margin: 0; overflow-wrap: anywhere; }
+  h1 { font-size: 76px; line-height: 1.12; font-weight: 800; letter-spacing: -.035em; white-space: pre-line; text-wrap: balance; }
+  .section-title::before {
+    content: ""; display: block; width: 76px; height: 8px; border-radius: 5px;
+    margin-bottom: 24px; background: var(--second);
+  }
+  .detail { color: var(--muted); font-size: 46px; line-height: 1.36; white-space: pre-line; text-wrap: balance; }
+  .profile {
+    position: relative; display: grid; place-items: center; width: 280px; height: 280px;
+    margin: 0 0 23px 13px;
+  }
+  .profile .avatar { width: 228px; height: 228px; font-size: 87px; letter-spacing: -.05em; }
+  .ring { position: absolute; inset: 12px; border-radius: 50%; border: 2px solid var(--accent); }
+  .profile .wave { position: absolute; right: -10px; bottom: 15px; height: 50px; padding: 0 16px; background: var(--card); border: 2px solid var(--line); border-radius: 60px; }
+  .hook h1, .cta h1 { font-size: 86px; }
+  .cards { display: flex; flex-direction: column; gap: 16px; }
+  .row {
+    display: grid; grid-template-columns: 70px 1fr; gap: 20px; align-items: start;
+    padding: 19px 24px; border-radius: 25px; border: 2px solid var(--line); background: var(--card);
+  }
+  .row h2 { color: var(--ink); font-size: 43px; line-height: 1.18; }
+  .row p { color: var(--muted); font-size: 32px; line-height: 1.25; margin-top: 7px; }
+  .icon {
+    display: grid; place-items: center; width: 60px; height: 60px; border-radius: 50%;
+    color: var(--accent); background: var(--mark); font-size: 31px; font-weight: 750;
+    font-variant-numeric: tabular-nums;
+  }
+  .compare .cards { gap: 24px; }
+  .compare .row { padding: 32px; }
+  .compare .row h2 { font-size: 52px; }
+  .compare .row p { font-size: 41px; }
+  .compare .row:first-child { background: var(--bad-bg); }
+  .compare .row:first-child .icon { color: var(--bad); }
+  .compare .row:last-child { background: var(--good-bg); }
+  .steps .row { position: relative; }
+  .steps .row:not(:last-child)::after {
+    content: ""; position: absolute; top: 100%; left: 51px; width: 3px; height: 18px;
+    border-radius: 5px; background: var(--accent);
+  }
+  .steps h1, .checklist h1, .stat h1 { font-size: 64px; }
+  .stat { gap: 26px; }
+  .stat .value { font-size: 132px; line-height: 1.02; font-weight: 800; letter-spacing: -.045em; color: var(--accent); }
+  .stat .icon { width: 38px; height: 38px; font-size: 25px; }
+  .stat .row { grid-template-columns: 44px 1fr; }
+  .cta .rule { height: 5px; width: 96px; background: var(--second); border-radius: 5px; }
+  .cta .detail { padding-top: 14px; font-size: 43px; }
+  .overlay-card {
+    position: absolute; left: 64px; bottom: 550px; max-width: 485px; border-radius: 23px;
+    padding: 19px 24px; background: var(--card); border: 2px solid var(--line);
+    box-shadow: 0 5px 24px #0002;
+  }
+  .overlay-card h2 { font-size: 39px; line-height: 1.24; }
+  .overlay-card p { font-size: 28px; margin-top: 8px; color: var(--accent); }
+  .subtitle {
+    position: absolute; left: 64px; right: 132px; bottom: 340px; min-height: 72px;
+    display: flex; flex-direction: column; align-items: center; justify-content: flex-end;
+    gap: 5px; text-align: center; font-size: 53px; line-height: 1.18; font-weight: 700;
+  }
+  .subtitle div {
+    display: block; max-width: 100%; white-space: pre; color: #fff;
+    padding: 4px 22px 7px; border-radius: 14px; background: #192129f2;
+  }
+</style>
+</head>
+<body>
+<header class="safe header">
+  <div class="track"><span></span></div>
+  <div class="header-row"><div class="badge"></div><div class="presenter" hidden></div></div>
+</header>
+<main class="safe content"></main>
+<aside class="overlay-card" hidden></aside>
+<div class="subtitle" hidden></div>
+<script>
+  const content = document.querySelector(".content");
+  const subtitle = document.querySelector(".subtitle");
+  const presenter = document.querySelector(".presenter");
+  const badge = document.querySelector(".badge");
+  const overlayCard = document.querySelector(".overlay-card");
+  let config, scene, rows, rings, waves, profileAvatar, activeCue;
+
+  function node(tag, cls, text) {
+    const element = document.createElement(tag);
+    if (cls) element.className = cls;
+    if (text) element.textContent = text;
+    return element;
+  }
+
+  function avatar(size, source) {
+    const circle = node("div", "avatar " + size, source ? "" : "JC");
+    if (source) {
+      const image = document.createElement("img");
+      image.src = source;
+      image.alt = "";
+      circle.append(image);
+    }
+    return circle;
+  }
+
+  function waveform() {
+    const wave = node("div", "wave");
+    for (let i = 0; i < 5; i++) wave.append(node("span"));
+    return wave;
+  }
+
+  window.setup = function (options) {
+    config = options;
+    badge.textContent = config.badge;
+  };
+
+  window.showScene = function (data) {
+    scene = data;
+    rows = [];
+    rings = [];
+    profileAvatar = null;
+    activeCue = undefined;
+    const overlay = scene.overlayOnly;
+    document.body.className = config.theme + (overlay ? " overlay" : "");
+    content.className = "safe content " + scene.layout;
+    content.hidden = overlay;
+    overlayCard.hidden = !overlay;
+    content.replaceChildren();
+    presenter.replaceChildren();
+    subtitle.replaceChildren();
+    subtitle.hidden = true;
+    presenter.hidden = scene.layout === "hook" || !scene.avatar || overlay;
+    if (!presenter.hidden) presenter.append(avatar("small", scene.avatar), waveform());
+
+    const title = node("h1", "section-title", scene.title);
+    if (overlay) {
+      const note = scene.subtitleNote || scene.value || scene.tag || "";
+      overlayCard.replaceChildren(node("h2", "", scene.title));
+      if (note) overlayCard.append(node("p", "", note));
+    } else if (scene.layout === "hook") {
+      const profile = node("div", "profile");
+      rings = [node("div", "ring"), node("div", "ring")];
+      profileAvatar = avatar("", scene.avatar);
+      profile.append(...rings, profileAvatar, waveform());
+      content.append(profile, title, node("p", "detail", scene.detail));
+    } else if (scene.layout === "cta") {
+      content.append(node("div", "chip", config.badge.split(" · ")[0]), title,
+                     node("div", "rule"), node("p", "detail", scene.detail));
+    } else {
+      content.append(title);
+      if (scene.layout === "stat") content.append(node("div", "value", scene.value));
+      if (scene.layout === "checklist") content.append(node("div", "chip", scene.tag));
+      const list = node("div", "cards");
+      scene.items.forEach((item, index) => {
+        const symbol = {
+          compare: index === 0 ? "×" : "✓",
+          steps: String(index + 1).padStart(2, "0"),
+          stat: "·", checklist: "✓"
+        }[scene.layout];
+        const row = node("article", "row");
+        const copy = node("div");
+        copy.append(node("h2", "", item.label));
+        if (item.text) copy.append(node("p", "", item.text));
+        row.append(node("div", "icon", symbol), copy);
+        rows.push(row);
+        list.append(row);
+      });
+      content.append(list);
+    }
+    waves = [...document.querySelectorAll(".wave span")];
+    if (!overlay) {
+      const available = content.getBoundingClientRect();
+      const fits = () => Array.from(content.children).every(element => {
+        const rect = element.getBoundingClientRect();
+        return rect.top >= available.top - 1 && rect.bottom <= available.bottom + 1;
+      });
+      let scale = 1;
+      while (!fits() && scale > 0.72) {
+        scale = Math.max(0.72, scale - 0.04);
+        for (const item of content.children) item.style.zoom = scale;
+      }
+      if (!fits()) {
+        throw new Error("分镜 " + scene.id + " 内容超过安全区。请缩短标题或卡片文案。");
+      }
+    }
+  };
+
+  const clamp = x => Math.max(0, Math.min(1, x));
+  window.renderAt = function (t) {
+    const elapsed = Math.max(0, t - scene.start);
+    const progress = clamp(elapsed / (scene.end - scene.start));
+    document.body.style.setProperty("--progress", clamp(t / config.totalDuration));
+    if (profileAvatar) profileAvatar.style.transform = "scale(" + (1 + .085 * progress) + ")";
+    rings.forEach((ring, index) => {
+      const pulse = (elapsed * .55 + index * .5) % 1;
+      ring.style.transform = "scale(" + (1 + .18 * pulse) + ")";
+      ring.style.opacity = .63 * (1 - pulse) + .12;
+    });
+    waves.forEach((bar, index) => {
+      const height = .28 + .72 * Math.abs(Math.sin(elapsed * 6.1 + index * .66));
+      bar.style.transform = "scaleY(" + height + ")";
+    });
+    rows.forEach((row, index) => {
+      const entry = clamp((progress - index * .13) / .16);
+      row.style.opacity = .62 + .38 * entry;
+      row.style.transform = "translateY(" + (12 * (1 - entry)) + "px)";
+      row.style.borderColor = entry >= .98 ? "var(--accent)" : "var(--line)";
+    });
+    const cue = scene.subtitles.find(entry => t >= entry.start && t < entry.end)
+      || (t >= scene.speechEnd && t < scene.end ? scene.subtitles.at(-1) : null);
+    if (cue !== activeCue) {
+      subtitle.replaceChildren(...(cue?.lines || []).map(line => node("div", "", line)));
+      subtitle.hidden = !cue;
+      activeCue = cue;
+    }
+  };
+</script>
+</body>
+</html>
+

@@ -15,7 +15,12 @@ from urllib.request import Request, urlopen
 TEMPLATES = ("痛点型", "机制促销型", "证据型", "场景型", "种草型", "剧情型")
 HOOKS = ("猎奇揭秘", "放大痛点", "情感共鸣", "直观效果", "人群圈定", "背书承诺",
          "场景激发", "剧情引入", "促销优惠", "国货情怀")
-TIMELINES = {15: ((0, 3), (3, 8), (8, 15)), 30: ((0, 3), (3, 8), (8, 15), (15, 22), (22, 30))}
+TIMELINES = {
+    15: ((0, 3), (3, 8), (8, 15)),
+    25: ((0, 3), (3, 8), (8, 18), (18, 25)),
+    30: ((0, 3), (3, 8), (8, 15), (15, 22), (22, 30)),
+}
+VISUAL_ROLES = ("pain_scene", "comparison_mg", "result_evidence", "lifestyle_cta")
 PROMPT_LABELS = (
     ("basic_attributes", "基础属性"),
     ("shooting_relation", "拍摄关系"),
@@ -190,6 +195,11 @@ class Beat(JsonModel):
     end: int
     dialogue: str
     visual_action: str
+    visual_role: str = ""
+
+    def __post_init__(self):
+        if self.visual_role and self.visual_role not in VISUAL_ROLES:
+            raise ValueError("分镜 visual_role 不符合约定")
 
     @property
     def timecode(self) -> str:

@@ -9,22 +9,30 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import uuid
 import wave
+from array import array
 from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
-from .models import ProductBrief, StrategyReport, VideoScript, image_data_uri, json_text, write_json
+from .models import Beat, ProductBrief, StrategyReport, VideoScript, image_data_uri, json_text, write_json
 from .video_backends import BackendResult, SLUGS
 
 
 FPS = 30
 WIDTH, HEIGHT = 1080, 1920
 EDITORIAL_TOP = 165
+SUBTITLE_BASELINE = 1560
+SUBTITLE_MAX_HEIGHT = 161
 SAMPLE_RATE = 48000
+BREATH_SECONDS = 0.25
+TAIL_SECONDS = 0.35
+MAX_GAP_SECONDS = 0.40
+FADE_SECONDS = 0.25
 COVER_SIZES = {"3x4": 1440, "9x16": 1920}
 SPEAKER = "zh_male_m191_uranus_bigtts"
 TTS_KEYS = {"VOLC_SPEECH_API_KEY", "VOLC_SPEECH_HOST", "VOLC_SPEECH_SPEAKER_ID"}
@@ -43,7 +51,7 @@ def comparison_mg_html(script: VideoScript, reference_uri: str = "") -> str:
     family = "错题" in script.to_json() or "复测" in script.to_json()
     title_left, title_right = ("手抄错题", "空白复测") if family else ("旧做法", "新做法")
     keyword_left, keyword_right = ("手抄", "直出") if family else ("旧法", "直做")
-    subtitle_left, subtitle_right = ("写完还要翻找", "周末接着重做") if family else ("步骤容易断", "结果能复核")
+    subtitle_left, subtitle_right = ("容易照着答案抄", "留白给孩子重做") if family else ("步骤容易断", "结果能复核")
     icon = '<svg class="mg-icon" viewBox="0 0 96 96" aria-hidden="true"><path d="M20 24h56v48H20zM30 16h36M32 40h32M32 54h20"/><circle cx="68" cy="68" r="10"/></svg>'
     image = f'<img class="mg-broll" src="{escape(reference_uri)}" alt="画中画产品参考图">' if reference_uri else '<div class="mg-broll placeholder">产品画面</div>'
     return _document(f"""
@@ -62,80 +70,102 @@ body{{width:1080px;height:1920px;background:#050505;color:#fff;overflow:hidden}}
 
 
 def editorial_layers(product: str, uri: str, script: VideoScript, beat_index: int) -> str:
-    anchor = ("家长真实痛点", "一眼看懂做法", "周末复测省心")[min(beat_index, 2)]
-    core = ("找题", "归档", "复测")[min(beat_index, 2)]
+    beat = script.beats[beat_index]
+    is_evidence = beat.visual_role == "result_evidence"
+    anchor = core = cta = ""
+    if beat.visual_role == "pain_scene":
+        anchor = "真实痛点"
+    elif is_evidence:
+        anchor = "一眼看懂结果"
+    elif beat.visual_role == "lifestyle_cta":
+        comment = re.search(r"评论区留([^，。]+)，(领[^。！？]+)", beat.dialogue)
+        if comment:
+            cta = f"评论区留【{comment[1]}】{comment[2]}"
+    elif not beat.visual_role:
+        anchor = ("家长真实痛点", "一眼看懂做法", "周末复测省心")[min(beat_index, 2)]
+        core = ("找题", "归档", "复测")[min(beat_index, 2)]
     image = f'<img src="{escape(uri)}" alt="">' if uri else f'<div class="paper">{escape(product)}</div>'
+    layers = "".join(f'<div class="editorial-{name}">{escape(value)}</div>'
+                     for name, value in (("anchor", anchor), ("core", core)) if value)
+    if cta:
+        layers += f'<div class="editorial-cta"><span>{escape(cta)}</span></div>'
+    evidence_bottom = 440
+    # Two-line subtitles can rise above the nominal 440px bottom inset.
+    evidence_clearance = HEIGHT - SUBTITLE_BASELINE + SUBTITLE_MAX_HEIGHT + 8 - evidence_bottom
+    layout = "editorial editorial-evidence" if is_evidence else "editorial"
+    safe_top, safe_right, safe_bottom = (235, 32, evidence_bottom) if is_evidence else (160, 140, 340)
     return _document(f"""
 body{{width:1080px;height:1920px;background:#e7d8bd;overflow:hidden}}
 .editorial{{position:relative;height:100%;padding:{EDITORIAL_TOP}px 140px 340px 115px}}.editorial-media{{position:absolute;inset:0;z-index:0}}
 .editorial-media img,.editorial-media .paper{{width:100%;height:100%;object-fit:cover;filter:saturate(.88) brightness(.82)}}
 .editorial-anchor{{position:relative;z-index:2;text-align:center;color:#fff;font-size:31px;text-shadow:0 2px 8px #000;margin:0 auto}}
 .editorial-core{{position:absolute;z-index:2;left:74px;top:520px;writing-mode:vertical-rl;color:#f3efe5aa;text-shadow:0 2px 8px #000;font:900 112px/1 {SERIF};letter-spacing:10px}}
-""", f'<main class="editorial" data-safe-top="160" data-safe-bottom="340" data-safe-right="140"><div class="editorial-media">{image}</div><div class="editorial-anchor">{escape(anchor)}</div><div class="editorial-core">{escape(core)}</div></main>')
+.editorial-cta{{position:absolute;z-index:2;bottom:558px;left:55px;width:885px;text-align:center;color:#fff8e7;font-size:42px;font-weight:650}}
+.editorial-cta span{{background:#2b2017ee;border-radius:48px;padding:16px 32px;display:inline-block;max-width:100%}}
+.editorial-evidence{{background:linear-gradient(145deg,#f1e4cf,#c4a17d)}}
+.editorial-evidence .editorial-media{{inset:235px 32px {evidence_bottom}px;padding-bottom:{evidence_clearance}px;display:flex;align-items:center;justify-content:center}}
+.editorial-evidence .editorial-media img{{width:auto;height:auto;max-width:100%;max-height:100%;object-fit:contain;filter:none;border-radius:12px;box-shadow:0 8px 24px #432c2033}}
+.editorial-evidence .editorial-anchor{{width:fit-content;background:rgba(18,22,30,.68);padding:8px 22px;border-radius:999px}}
+""", f'<main class="{layout}" data-safe-top="{safe_top}" data-safe-bottom="{safe_bottom}" data-safe-right="{safe_right}"><div class="editorial-media">{image}</div>{layers}</main>')
 
 
 @dataclass(frozen=True)
 class Subtitle:
-    start_frame: int
-    end_frame: int
+    start: float
+    end: float
     lines: tuple[str, ...]
 
     @property
+    def start_frame(self) -> int:
+        return math.ceil(self.start * FPS - 1e-9)
+
+    @property
+    def end_frame(self) -> int:
+        return math.ceil(self.end * FPS - 1e-9)
+
+    @property
     def enable(self) -> str:
-        return f"gte(t,{self.start_frame / FPS:.6f})*lt(t,{self.end_frame / FPS:.6f})"
+        return f"gte(t,{self.start:.9f})*lt(t,{self.end:.9f})"
 
 
 def subtitle_events(text: str, start: float, finish: float) -> list[Subtitle]:
-    token = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9+%./-]*|[^\s]")
-    sentence_end = "。？！；"
-    lines = []
-    line = ""
-    for word in token.findall(text):
-        while len(word) > 14:
-            if line:
-                lines.append(line)
-                line = ""
-            lines.append(word[:14])
-            word = word[14:]
-        if len(line) + len(word) > 14:
-            lines.append(line)
-            line = ""
-        line += word
-        if word in sentence_end:
-            lines.append(line)
-            line = ""
-    if line:
-        lines.append(line)
-    for index, tail in enumerate(lines[1:], 1):
-        previous = lines[index - 1]
-        if len(tail) > 2 or len(previous) < 5 or previous[-1] in sentence_end:
+    limit = 15
+    punctuation = "，。？！；、："
+    clause_break = re.compile(rf"(?<=[{punctuation}])(?![{punctuation}])")
+    groups = []
+    for sentence in re.split(rf"(?<=[。？！；])(?![{punctuation}])", re.sub(r"\s+", "", text)):
+        if not sentence:
             continue
-        if index < len(lines) - 1 and tail[-1] not in sentence_end:
-            continue
-        comma = max(previous.rfind("，"), previous.rfind(",")) + 1
-        if comma >= 3 and 3 <= len(previous) - comma + len(tail) <= 14:
-            split = comma
+        lines = [""]
+        for clause in clause_break.split(sentence):
+            if lines[-1] and len(lines[-1]) + len(clause) > limit:
+                lines.append("")
+            while len(clause) > limit:
+                # Keep a final character and its punctuation from sitting alone.
+                split = min(limit, len(clause) - 3)
+                lines[-1] = clause[:split]
+                lines.append("")
+                clause = clause[split:]
+            lines[-1] += clause
+        # Fit whole sentences together when both take one line.
+        if len(lines) == 1 and groups and len(groups[-1]) == 1:
+            groups[-1] += tuple(lines)
         else:
-            # Keep Latin words intact when a nearby token boundary can fit both lines.
-            boundaries = (match.end() for match in token.finditer(previous))
-            split = max((end for end in boundaries if 3 <= end <= len(previous) - 2
-                         and len(previous) - end + len(tail) <= 14 and previous[end] not in "，,"),
-                        default=len(previous) - 2)
-        lines[index - 1], lines[index] = previous[:split], previous[split:] + tail
-    groups = [tuple(lines[i:i + 2]) for i in range(0, len(lines), 2)]
+            groups.extend(tuple(lines[i:i + 2]) for i in range(0, len(lines), 2))
     if not groups:
         return []
-    first, last = round(start * FPS), round(finish * FPS)
-    if last - first < len(groups):
+    interval = finish - start
+    if interval * FPS + 1e-9 < len(groups):
         raise ValueError("字幕区间过短，无法给每屏分配独立画格。")
     counts = [sum(map(len, group)) for group in groups]
     total = sum(counts)
     result = []
-    cursor, consumed = first, 0
+    cursor, consumed = start, 0
     for index, (group, weight) in enumerate(zip(groups, counts, strict=True), 1):
         consumed += weight
-        ideal = first + round((last - first) * consumed / total)
-        boundary = min(max(ideal, cursor + 1), last - (len(groups) - index))
+        ideal = start + interval * consumed / total
+        latest = finish - (len(groups) - index) / FPS
+        boundary = finish if index == len(groups) else min(max(ideal, cursor + 1 / FPS), latest)
         result.append(Subtitle(cursor, boundary, group))
         cursor = boundary
     return result
@@ -199,71 +229,124 @@ def _media(tool: str, *args: str | Path) -> str:
     return result.stdout
 
 
-def _fit_voice(dialogue: str, slot: int, mode: str, config: dict, work: Path) -> tuple[float, bytes]:
+def _synthesize_voice(dialogue: str, mode: str, config: dict, work: Path) -> bytes:
     raw = work / "voice.mp3"
     pcm = work / "voice.wav"
-    resized = work / "resized.wav"
-    target = slot - 0.07
-    rates = (0, 8) if mode == "volc" else (0,)
-    for speech_rate in rates:
-        if mode == "volc":
-            raw.write_bytes(_volc_audio(dialogue, config, speech_rate=speech_rate))
-        else:
-            edge = shutil.which("edge-tts")
-            args = [edge] if edge else ["uvx", "--from", "edge-tts", "edge-tts"]
-            _media(args[0], *args[1:], "--voice", "zh-CN-YunxiNeural", "--text", dialogue, "--write-media", raw)
-        _media("ffmpeg", "-v", "error", "-y", "-i", raw, "-ac", "1", "-ar", str(SAMPLE_RATE),
-               "-af", "highpass=f=65,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,"
-               "areverse,silenceremove=start_periods=1:start_duration=0.02:start_threshold=-48dB,areverse",
-               "-c:a", "pcm_s16le", pcm)
-        with wave.open(str(pcm), "rb") as audio:
-            spoken = audio.getnframes() / SAMPLE_RATE
-            if 0 < spoken <= target:
-                return spoken, audio.readframes(audio.getnframes())
-        if 0 < spoken <= slot * 1.18:
-            rate = min(spoken / target, 1.18)
-            _media("ffmpeg", "-v", "error", "-y", "-i", pcm, "-af", f"atempo={rate:.6f}", resized)
-            with wave.open(str(resized), "rb") as audio:
-                spoken = audio.getnframes() / SAMPLE_RATE
-                if 0 < spoken <= slot:
-                    return spoken, audio.readframes(audio.getnframes())
-    raise RuntimeError("口播无法在自然语速下放入固定分段。")
+    if mode == "volc":
+        raw.write_bytes(_volc_audio(dialogue, config))
+    else:
+        edge = shutil.which("edge-tts")
+        args = [edge] if edge else ["uvx", "--from", "edge-tts", "edge-tts"]
+        _media(args[0], *args[1:], "--voice", "zh-CN-YunxiNeural", "--text", dialogue, "--write-media", raw)
+    _media("ffmpeg", "-v", "error", "-y", "-i", raw, "-ac", "1", "-ar", str(SAMPLE_RATE),
+           "-af", "highpass=f=65", "-c:a", "pcm_s16le", pcm)
+    with wave.open(str(pcm), "rb") as audio:
+        return audio.readframes(audio.getnframes())
 
 
-def _audio_for_script(script: VideoScript, mode: str, config: dict, work: Path) -> tuple[Path, list[Subtitle]]:
+def _trim_voice(data: bytes) -> tuple[bytes, int, int, int]:
+    """Keep 10 ms of room around speech and shorten only interior silences over the limit."""
+    samples = array("h", data)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    threshold = round(32768 * 10 ** (-48 / 20))
+    guard = round(0.01 * SAMPLE_RATE)
+    breath = round(BREATH_SECONDS * SAMPLE_RATE)
+    limit = round(MAX_GAP_SECONDS * SAMPLE_RATE)
+    first = next((i for i, value in enumerate(samples) if abs(value) >= threshold), None)
+    if first is None:
+        raise RuntimeError("配音未检测到有效人声。")
+    last = len(samples) - next(i for i, value in enumerate(reversed(samples)) if abs(value) >= threshold)
+    start, end = max(0, first - guard), min(len(samples), last + guard)
+    pieces = []
+    cursor, previous, longest = start, first, 0
+    for index in range(first + 1, last):
+        if abs(samples[index]) < threshold:
+            continue
+        pause = index - previous - 1
+        if pause > limit:
+            cut = previous + 1 + breath // 2
+            pieces.append(data[cursor * 2:cut * 2])
+            cursor = cut + pause - breath
+            pause = breath
+        longest = max(longest, pause)
+        previous = index
+    pieces.append(data[cursor * 2:end * 2])
+    return b"".join(pieces), first - start, end - last, longest
+
+
+@dataclass(frozen=True)
+class Shot:
+    start: float
+    voice_end: float
+    end: float
+
+
+@dataclass(frozen=True)
+class AudioTimeline:
+    track: Path
+    shots: list[Shot]
+    subtitles: list[Subtitle]
+    max_gap_seconds: float
+
+    @property
+    def duration_seconds(self) -> float:
+        return self.shots[-1].end
+
+    @property
+    def shot_durations(self) -> list[float]:
+        return [shot.end - shot.start for shot in self.shots]
+
+
+def _audio_for_script(script: VideoScript, mode: str, config: dict, work: Path) -> AudioTimeline:
     narration = work / "narration.wav"
-    subtitles = []
+    shots, subtitles = [], []
+    cursor = last_trailing = previous_gap = max_gap = 0
     with wave.open(str(narration), "wb") as output:
         output.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
-        for beat in script.beats:
-            slot = beat.end - beat.start
-            spoken = slot
-            data = b""
-            if mode != "silent":
-                spoken, data = _fit_voice(beat.dialogue, slot, mode, config, work)
-            output.writeframes(data + bytes(slot * SAMPLE_RATE * 2 - len(data)))
-            subtitles.extend(subtitle_events(beat.dialogue, beat.start, beat.start + spoken))
-    return narration, subtitles
+        for index, beat in enumerate(script.beats, 1):
+            leading = trailing = 0
+            if mode == "silent":
+                spoken = (beat.end - beat.start) * SAMPLE_RATE
+                data, gap = bytes(spoken * 2), 0
+            else:
+                data, leading, trailing, interior_gap = _trim_voice(_synthesize_voice(beat.dialogue, mode, config, work))
+                spoken = len(data) // 2
+                gap = round((TAIL_SECONDS if index == len(script.beats) else BREATH_SECONDS) * SAMPLE_RATE)
+                max_gap = max(max_gap, last_trailing + previous_gap + leading, interior_gap)
+                last_trailing, previous_gap = trailing, gap
+            output.writeframesraw(data)
+            output.writeframesraw(bytes(gap * 2))
+            shot = Shot(cursor / SAMPLE_RATE, (cursor + spoken - trailing) / SAMPLE_RATE,
+                        (cursor + spoken + gap) / SAMPLE_RATE)
+            shots.append(shot)
+            subtitles.extend(subtitle_events(beat.dialogue, (cursor + leading) / SAMPLE_RATE, shot.voice_end))
+            cursor += spoken + gap
+    max_gap_seconds = max(max_gap, last_trailing + previous_gap) / SAMPLE_RATE
+    return AudioTimeline(narration, shots, subtitles, max_gap_seconds)
 
 
 def _photo_assets(brief: ProductBrief) -> list[tuple[str, str]]:
     result = []
     for path in map(Path, brief.product_images):
         try:
-            result.append((path.stem, image_data_uri(path)))
+            uri = image_data_uri(path)
         except (OSError, ValueError):
-            continue
+            uri = ""
+        result.append((path.stem, uri))
     return result
 
 
-def _photo_for_beat(assets, action: str):
-    if not assets:
-        return ""
-    if re.search(r"打印|出纸", action):
+def _photo_for_beat(assets: list[tuple[str, str]], beat: Beat) -> str:
+    positions = {"pain_scene": 0, "comparison_mg": 1, "result_evidence": 1, "lifestyle_cta": 2}
+    if beat.visual_role:
+        position = positions[beat.visual_role]
+        return assets[position][1] if position < len(assets) else ""
+    if re.search(r"打印|出纸", beat.visual_action):
         for name, uri in assets:
-            if re.search(r"print|打印|出纸", name, re.I):
+            if uri and re.search(r"print|打印|出纸", name, re.I):
                 return uri
-    return assets[0][1]
+    return next((uri for _, uri in assets if uri), "")
 
 
 def _document(css: str, body: str) -> str:
@@ -365,54 +448,84 @@ font-size:53px;font-weight:750;line-height:1.25;text-align:center;white-space:no
 """, body))
     subtitle = page.locator("#sub")
     box = subtitle.bounding_box()
-    if not box or box["width"] > 885.0 or box["height"] > 161:
+    if not box or box["width"] > 885.0 or box["height"] > SUBTITLE_MAX_HEIGHT:
         raise RuntimeError("字幕超出本地视频安全区。")
     subtitle.screenshot(path=path, omit_background=True)
 
 
-def _encode(script, stills, subtitles, track, path):
+def _encode(script: VideoScript, stills: list[Path], subtitles: list[tuple[Subtitle, Path]],
+            timeline: AudioTimeline, mode: str, bgm: Path | None, path: Path):
     inputs = []
     filters = []
-    video_labels = []
-    for index, (beat, still) in enumerate(zip(script.beats, stills, strict=True)):
-        frames = (beat.end - beat.start) * FPS
-        inputs.extend(["-i", still])
-        zoom = "1" if index == 1 else f"1+min(on,{frames - 1})*0.00045"
-        filters.append(f"[{index}:v]scale=2160:3840,setsar=1,zoompan=z='{zoom}':x='iw/2-iw/zoom/2':"
-                       f"y='(ih-ih/zoom)*{EDITORIAL_TOP}/{HEIGHT}':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p[v{index}]")
-        video_labels.append(f"[v{index}]")
-    filters.append(f"{''.join(video_labels)}concat=n={len(stills)}:v=1:a=0[cut]")
-    previous = "cut"
+    fade_frames = round(FADE_SECONDS * FPS)
+    for index, (beat, shot, still) in enumerate(zip(script.beats, timeline.shots, stills, strict=True)):
+        offset = round(shot.start * FPS) - (fade_frames if index else 0)
+        frames = round(shot.end * FPS) - offset
+        if beat.visual_role == "result_evidence":
+            inputs.extend(["-framerate", str(FPS), "-i", still])
+            filters.append(f"[{index}:v]setsar=1,loop=loop={frames - 1}:size=1:start=0,format=yuv420p[v{index}]")
+        else:
+            inputs.extend(["-i", still])
+            zoom = "1" if beat.visual_role == "comparison_mg" else f"1+min(on,{frames - 1})*0.00045"
+            filters.append(f"[{index}:v]scale=2160:3840,setsar=1,zoompan=z='{zoom}':x='iw/2-iw/zoom/2':"
+                           f"y='(ih-ih/zoom)*{EDITORIAL_TOP}/{HEIGHT}':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p[v{index}]")
+    previous = "v0"
+    for index, shot in enumerate(timeline.shots[1:], 1):
+        # Add pre-roll to the incoming still so each fade overlaps the outgoing pause.
+        offset = (round(shot.start * FPS) - fade_frames) / FPS
+        label = f"cut{index}"
+        filters.append(f"[{previous}][v{index}]xfade=transition=fade:duration={FADE_SECONDS}:offset={offset:.9f}[{label}]")
+        previous = label
     for index, (event, image) in enumerate(subtitles):
         inputs.extend(["-i", image])
         label = f"s{index}"
         filters.append(f"[{previous}][{len(stills) + index}:v]overlay=x='55+(885-overlay_w)/2':"
-                       f"y='1560-overlay_h':enable='{event.enable}'[{label}]")
+                       f"y='{SUBTITLE_BASELINE}-overlay_h':enable='{event.enable}'[{label}]")
         previous = label
-    _media("ffmpeg", "-v", "error", "-y", "-filter_complex_threads", "1", *inputs, "-i", track,
-           "-filter_complex", ";".join(filters), "-map", f"[{previous}]", "-map", f"{len(stills) + len(subtitles)}:a:0",
+    duration = timeline.duration_seconds
+    audio_index = len(stills) + len(subtitles)
+    inputs.extend(["-i", timeline.track])
+    audio = f"{audio_index}:a:0"
+    if mode != "silent" or bgm:
+        if bgm:
+            inputs.extend(["-stream_loop", "-1", "-i", bgm])
+        else:
+            # Three quiet, phase-shifted tones form a warm sustained chord.
+            inputs.extend(["-f", "lavfi", "-i", "aevalsrc=0.32*sin(2*PI*146.83*t)"
+                           "+0.18*sin(2*PI*185*t+0.7)+0.16*sin(2*PI*220*t+1.2):s=48000"])
+        normalize = "loudnorm=I=-16:TP=-1.5:LRA=11," if mode != "silent" else ""
+        filters.extend([
+            f"[{audio}]{normalize}aformat=sample_rates={SAMPLE_RATE}:channel_layouts=mono[voice]",
+            f"[{audio_index + 1}:a:0]aformat=sample_rates={SAMPLE_RATE}:channel_layouts=mono,volume=0.035,"
+            f"atrim=duration={duration:.9f},afade=t=in:d=0.55,afade=t=out:st={max(0, duration - 0.65):.9f}:d=0.65[bed]",
+            "[voice][bed]amix=inputs=2:duration=first:normalize=0[mix]",
+        ])
+        audio = "[mix]"
+    _media("ffmpeg", "-v", "error", "-y", "-filter_complex_threads", "1", *inputs,
+           "-filter_complex", ";".join(filters), "-map", f"[{previous}]", "-map", audio,
            "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-crf", "23", "-maxrate", "1550k",
            "-bufsize", "3100k", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
-           "-t", str(script.duration_seconds), path)
+           "-t", f"{duration:.9f}", path)
 
 
-def _verify_video(path: Path, duration: int):
+def _verify_video(path: Path, duration: float) -> tuple[int, float]:
     info = json.loads(_media("ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", path))
     video = next((v for v in info["streams"] if v["codec_type"] == "video"), {})
     audio = next((a for a in info["streams"] if a["codec_type"] == "audio"), {})
     if (video.get("width"), video.get("height"), video.get("r_frame_rate"), video.get("codec_name"),
             audio.get("codec_name")) != (WIDTH, HEIGHT, "30/1", "h264", "aac"):
         raise RuntimeError("成片宽高、帧率或声画编码校验失败。")
-    if not math.isclose(float(info["format"]["duration"]), duration, abs_tol=0.05):
+    actual_duration = float(info["format"]["duration"])
+    if not math.isclose(actual_duration, duration, abs_tol=0.05):
         raise RuntimeError("成片时长与分镜未对齐。")
     size = path.stat().st_size
     if size > 15_000_000:
         raise RuntimeError("成片超过 15 MB。")
-    return size
+    return size, actual_duration
 
 
 def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *, tts: str,
-                  cover_style: str = "editorial") -> BackendResult:
+                  cover_style: str = "editorial", bgm: Path | None = None) -> BackendResult:
     missing = [name for name in ("ffmpeg", "ffprobe") if not shutil.which(name)]
     if missing:
         return BackendResult("needs_configuration", "本地成片需要 " + "、".join(missing) + "，FFmpeg 须包含 libx264 与 AAC。")
@@ -424,20 +537,30 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
         raise ValueError("TTS 模式须为 auto、edge 或 silent")
     warnings = []
     config = {}
+    configured_bgm = os.getenv("JC_VIDEO_BGM", "").strip()
+    if bgm is None and configured_bgm:
+        bgm = Path(configured_bgm)
+    if bgm is not None:
+        bgm = bgm.expanduser().resolve()
+        if not bgm.is_file():
+            return BackendResult("needs_configuration", "找不到指定的本地配乐文件。")
     if tts == "auto":
         try:
             config = _config()
         except (OSError, UnicodeError):
             pass
-        mode = "volc" if config.get("VOLC_SPEECH_API_KEY") else "silent"
-        if mode == "silent":
-            warnings.append("豆包 Seed-TTS 2.0 凭证不可用，已使用静音音轨。")
+        if not config.get("VOLC_SPEECH_API_KEY"):
+            return BackendResult("needs_configuration", "豆包 Seed-TTS 2.0 凭证不可用。可改用 --tts edge 或 --tts silent。")
+        mode = "volc"
     else:
         mode = tts
     product = brief.product_name
     assets = _photo_assets(brief)
-    if not assets:
+    cover_photo = next((uri for _, uri in assets if uri), "")
+    if not cover_photo:
         warnings.append("缺少可读取的产品图，成片仅作带字幕的排版预览。")
+    elif len(assets) < 3 or any(not uri for _, uri in assets[:3]):
+        warnings.append("前三个素材位有缺图，相应镜头使用预览底板。")
     files = []
     records = []
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -454,44 +577,30 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
             for index, script in enumerate(report.scripts, 1):
                 audio_dir = work / str(index)
                 audio_dir.mkdir()
-                voice = mode
                 try:
-                    track, events = _audio_for_script(script, mode, config, audio_dir)
-                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
-                    if mode == "silent":
-                        raise
-                    warnings.append(f"脚本 {index:02d} 配音不可用或时长不合适，已使用静音音轨。")
-                    voice = "silent"
-                    track, events = _audio_for_script(script, voice, config, audio_dir)
-                locked.append((track, events, voice))
+                    locked.append(_audio_for_script(script, mode, config, audio_dir))
+                except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                    detail = f"{exc}" if type(exc) is RuntimeError else "请检查配音配置和音频格式。"
+                    raise RuntimeError(f"脚本 {index:02d} 音频处理失败。{detail}") from exc
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch()
                 page = browser.new_page()
                 for label, height in COVER_SIZES.items():
                     target = cover_dir / f"cover_{label}.png"
-                    _cover(page, product, report.scripts[0].title, assets[0][1] if assets else "", target, height,
+                    _cover(page, product, report.scripts[0].title, cover_photo, target, height,
                            style=cover_style, portrait_image=brief.portrait_image,
                            portrait_cutout_image=brief.portrait_cutout_image, warnings=warnings)
                     files.append(target)
                 still_cache = {}
                 subtitle_cache = {}
-                for index, (script, (track, events, voice)) in enumerate(zip(report.scripts, locked, strict=True), 1):
+                for index, (script, timeline) in enumerate(zip(report.scripts, locked, strict=True), 1):
                     stills = []
-                    opening_index = (index - 1) % len(assets) if assets else 0
-                    opening = assets[opening_index][1] if assets else ""
-                    next_assets = assets[opening_index + 1:] + assets[:opening_index]
-                    mg_reference = next((uri for _, uri in next_assets if uri != opening), opening)
                     for beat_index, beat in enumerate(script.beats):
-                        if beat_index == 0:
-                            uri = opening
-                        elif beat_index == 1:
-                            uri = mg_reference
-                        else:
-                            uri = _photo_for_beat(assets, beat.visual_action)
-                        cache_key = (uri, beat_index, script.title if beat_index == 1 else "")
+                        uri = _photo_for_beat(assets, beat)
+                        cache_key = (uri, beat.visual_role or beat_index, beat.dialogue)
                         if cache_key not in still_cache:
                             asset = work / f"still_{len(still_cache)}.png"
-                            if beat_index == 1:
+                            if beat.visual_role == "comparison_mg":
                                 page.set_viewport_size({"width": WIDTH, "height": HEIGHT})
                                 _set_page(page, comparison_mg_html(script, uri))
                                 page.screenshot(path=asset, animations="disabled")
@@ -499,7 +608,7 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
                                 _still(page, product, uri, asset, script, beat_index)
                             still_cache[cache_key] = asset
                         stills.append(still_cache[cache_key])
-                    for event in events:
+                    for event in timeline.subtitles:
                         if event.lines not in subtitle_cache:
                             target = work / f"subtitle_{len(subtitle_cache)}.png"
                             _subtitle(page, event.lines, target)
@@ -507,21 +616,24 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
                     stem = f"video_{index:02d}_{SLUGS[script.template]}"
                     target = video_dir / f"{stem}.mp4"
                     temporary = work / f"{stem}.mp4"
-                    _encode(script, stills, [(event, subtitle_cache[event.lines]) for event in events], track, temporary)
-                    size = _verify_video(temporary, script.duration_seconds)
+                    _encode(script, stills, [(event, subtitle_cache[event.lines]) for event in timeline.subtitles],
+                            timeline, mode, bgm, temporary)
+                    size, actual_duration = _verify_video(temporary, timeline.duration_seconds)
                     temporary.replace(target)
                     files.append(target)
                     frames = []
-                    for beat_index, beat in enumerate(script.beats, 1):
+                    for beat_index, shot in enumerate(timeline.shots, 1):
                         qa = qa_dir / f"{stem}_shot_{beat_index:02d}.png"
-                        timestamp = beat.start + min(0.8, (beat.end - beat.start) / 2)
+                        timestamp = shot.start + min(0.8, (shot.voice_end - shot.start) / 2)
                         _media("ffmpeg", "-v", "error", "-y", "-ss", str(timestamp), "-i", target, "-frames:v", "1", qa)
                         frames.append(str(qa.relative_to(out_dir)))
                         files.append(qa)
-                    records.append({"video": str(target.relative_to(out_dir)), "size_bytes": size, "tts": voice,
-                                    "duration_seconds": script.duration_seconds, "qa": frames,
+                    records.append({"video": str(target.relative_to(out_dir)), "size_bytes": size, "tts": mode,
+                                    "duration_seconds": round(actual_duration, 2),
+                                    "max_gap_seconds": round(timeline.max_gap_seconds, 2) if mode != "silent" else None,
+                                    "shot_durations": [round(duration, 3) for duration in timeline.shot_durations], "qa": frames,
                                     "subtitle_windows": [{"start_frame": e.start_frame, "end_frame": e.end_frame,
-                                                          "enable": e.enable} for e in events]})
+                                                          "enable": e.enable} for e in timeline.subtitles]})
                 browser.close()
     except (Error, RuntimeError, OSError, ValueError, subprocess.SubprocessError) as exc:
         message = str(exc) if type(exc) is RuntimeError else "请检查 Chromium、媒体依赖和输出目录权限。"

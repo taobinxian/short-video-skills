@@ -30,6 +30,7 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--out-dir", required=True, type=Path, help="交付物目录")
     run.add_argument("--backend", choices=BACKENDS, default=BACKENDS[0])
     run.add_argument("--tts", choices=("auto", "edge", "silent"), default="auto", help="本地成片配音方式")
+    run.add_argument("--bgm", type=Path, help="本地成片使用的已授权配乐")
     run.add_argument("--cover-style", choices=("editorial", "portrait_depth"), default="editorial",
                      help="封面样式，portrait_depth 使用人像前景压字")
     run.add_argument("--portrait-image", type=Path, help="portrait_depth 封面普通人像图")
@@ -73,7 +74,8 @@ def _run(args, brief: ProductBrief, directory: Path) -> int:
         except (RuntimeError, OSError) as exc:
             errors.append(str(exc) if type(exc) is RuntimeError else "报告导出失败，请检查输出权限。")
     if score.passed:
-        result = run_backend(args.backend, safe, report, directory, tts=args.tts, cover_style=args.cover_style)
+        result = run_backend(args.backend, safe, report, directory, tts=args.tts, cover_style=args.cover_style,
+                             bgm=args.bgm)
         files.extend(result.artifacts)
         warnings.extend(result.warnings)
         if result.status == "failed":

@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import re
 import tempfile
 import unittest
 import wave
@@ -36,8 +37,8 @@ class PipelineTest(unittest.TestCase):
             "05_content_matrix", "06_scripts",
         ])
         self.assertEqual([(s.template, s.duration_seconds) for s in report.scripts],
-                         [("痛点型", 15), ("机制促销型", 15), ("场景型", 30)])
-        self.assertEqual([beat.timecode for beat in report.scripts[0].beats], ["0-3s", "3-8s", "8-15s"])
+                         [("痛点型", 25), ("机制促销型", 25), ("场景型", 25)])
+        self.assertEqual([beat.timecode for beat in report.scripts[0].beats], ["0-3s", "3-8s", "8-18s", "18-25s"])
         self.assertIn("打印", report.sell_to_buy[2].buy_point)
         points = report.selling_points_5d
         self.assertTrue(points.effect.endswith("。"))
@@ -165,7 +166,7 @@ class PipelineTest(unittest.TestCase):
                 with patch.object(video_backends, "request_json", return_value={"id": "ark-task"}) as request:
                     result = video_backends.run_backend("ark_seedance", brief, report, Path(directory))
                 self.assertEqual(result.status, "submitted")
-                self.assertEqual(request.call_count, 4)
+                self.assertEqual(request.call_count, 6)
                 url, headers, payload = request.call_args.args
                 self.assertTrue(url.endswith("/contents/generations/tasks"))
                 self.assertEqual(headers["Authorization"], "Bearer test")
@@ -202,39 +203,87 @@ class PipelineTest(unittest.TestCase):
                 self.assertEqual(sent.get_header("X-api-resource-id"), resource)
                 self.assertEqual(json.loads(sent.data)["req_params"]["speaker"], speaker)
 
-    def test_volc_keeps_narration_when_a_beat_runs_long(self):
+    def test_volc_keeps_long_narration_and_trims_only_silence(self):
         sample_rate = local_studio.SAMPLE_RATE
         script = strategy_engine.local_strategy(test_brief()).scripts[0]
         beat = script.beats[0]
         script = replace(script, beats=[beat])
-        slot = beat.end - beat.start
-        for ratio, expected_rates in ((1.12, [0]), (1.25, [0, 8])):
-            with self.subTest(ratio=ratio), tempfile.TemporaryDirectory() as directory:
-                rates = []
+        voice = b"\x00\x08" * (2 * sample_rate)
+        silence = b"\x00\x00" * sample_rate
 
-                def synthesize(_line, _config, *, speech_rate=0):
-                    rates.append(speech_rate)
-                    return b"test audio"
+        def convert(_tool, *args):
+            self.assertNotIn("atempo", args[args.index("-af") + 1])
+            with wave.open(str(args[-1]), "wb") as output:
+                output.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
+                output.writeframes(silence + voice + silence + voice + silence)
 
-                def convert(_tool, *args):
-                    duration = slot * ratio / (1 + rates[-1] / 100)
-                    audio_filter = args[args.index("-af") + 1]
-                    if audio_filter.startswith("atempo="):
-                        tempo = float(audio_filter.removeprefix("atempo="))
-                        self.assertLessEqual(tempo, 1.18)
-                        duration /= tempo
-                    with wave.open(str(args[-1]), "wb") as output:
-                        output.setparams((1, 2, sample_rate, 0, "NONE", "not compressed"))
-                        output.writeframes(b"\x01\x00" * round(duration * sample_rate))
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(local_studio, "_volc_audio", return_value=b"test audio") as synthesize, \
+             patch.object(local_studio, "_media", side_effect=convert):
+            timeline = local_studio._audio_for_script(script, "volc", {}, Path(directory))
+            with wave.open(str(timeline.track), "rb") as audio:
+                decoded = audio.readframes(audio.getnframes())
+        synthesize.assert_called_once_with(beat.dialogue, {})
+        self.assertEqual(decoded.count(b"\x00\x08"), 4 * sample_rate)
+        self.assertAlmostEqual(timeline.duration_seconds, 4 + 0.02 + 0.25 + 0.35)
+        self.assertAlmostEqual(timeline.max_gap_seconds, 0.36)
 
-                with patch.object(local_studio, "_volc_audio", side_effect=synthesize), \
-                     patch.object(local_studio, "_media", side_effect=convert):
-                    track, subtitles = local_studio._audio_for_script(script, "volc", {}, Path(directory))
-                with wave.open(str(track), "rb") as audio:
-                    self.assertEqual(audio.getnframes(), slot * sample_rate)
-                    self.assertIn(1, audio.readframes(audio.getnframes()))
-                self.assertEqual(rates, expected_rates)
-                self.assertLessEqual(subtitles[-1].end_frame, beat.end * local_studio.FPS)
+    def test_four_beat_scripts_explain_the_whole_mistake_review_loop(self):
+        brief = ProductBrief.from_json(EXAMPLE.read_text())
+        report, score = evaluate(brief, strategy_engine.local_strategy(brief))
+        self.assertTrue(score.passed)
+        self.assertEqual(score.round2_score, 100)
+        for script in report.scripts:
+            with self.subTest(script=script.template):
+                self.assertEqual([beat.visual_role for beat in script.beats],
+                                 ["pain_scene", "comparison_mg", "result_evidence", "lifestyle_cta"])
+                spoken = "".join(beat.dialogue for beat in script.beats)
+                self.assertIn("错题管家", spoken)
+                self.assertLessEqual(85, len(re.sub(r"[\W_]", "", spoken)))
+                self.assertLessEqual(len(re.sub(r"[\W_]", "", spoken)), 120)
+                for action in ("错题", "发群", "归档", "问法", "类似题", "打印", "空白", "A4", "下周", "复测"):
+                    self.assertIn(action, script.beats[2].dialogue)
+                self.assertIn("评论区留", script.beats[-1].dialogue)
+                self.assertIn("年级+错题", script.beats[-1].dialogue)
+
+    def test_real_narration_controls_shots_and_subtitles(self):
+        rate = local_studio.SAMPLE_RATE
+        seconds = (1.7, 3.5, 3.5, 2.2)
+        script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
+        samples = [b"\x00\x08" * round(rate * duration) for duration in seconds]
+        with tempfile.TemporaryDirectory() as directory, \
+             patch.object(local_studio, "_synthesize_voice", side_effect=samples):
+            timeline = local_studio._audio_for_script(script, "volc", {}, Path(directory))
+            with wave.open(str(timeline.track), "rb") as audio:
+                self.assertAlmostEqual(audio.getnframes() / rate, sum(seconds) + 3 * 0.25 + 0.35)
+        self.assertAlmostEqual(timeline.duration_seconds, sum(seconds) + 3 * 0.25 + 0.35)
+        self.assertLessEqual(timeline.max_gap_seconds, 0.40)
+        for shot, spoken in zip(timeline.shots, seconds, strict=True):
+            self.assertAlmostEqual(shot.voice_end - shot.start, spoken)
+            self.assertLessEqual(shot.end - shot.voice_end, 0.40)
+        self.assertTrue(all(any(shot.start <= event.start < event.end <= shot.voice_end for shot in timeline.shots)
+                            for event in timeline.subtitles))
+
+    def test_visual_role_selects_the_exact_reference_slot(self):
+        script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
+        assets = [("notebook", "image-1"), ("printer", "image-2"), ("desk", "image-3")]
+        self.assertEqual([local_studio._photo_for_beat(assets, beat) for beat in script.beats],
+                         ["image-1", "image-2", "image-2", "image-3"])
+        self.assertEqual(local_studio._photo_for_beat([assets[0], ("printer", ""), assets[2]], script.beats[2]), "")
+        self.assertIn("真实痛点", local_studio.editorial_layers("错题管家", "image-1", script, 0))
+        self.assertIn("评论区留【年级+错题】领思路", local_studio.editorial_layers("错题管家", "image-3", script, 3))
+
+    def test_result_evidence_leaves_the_entire_worksheet_clear(self):
+        script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
+        evidence = local_studio.editorial_layers("错题管家", "image-2", script, 2)
+        self.assertIn("一眼看懂结果", evidence)
+        self.assertNotIn('class="editorial-core"', evidence)
+        self.assertIn('<main class="editorial editorial-evidence"', evidence)
+        self.assertIn('<img src="image-2"', evidence)
+        self.assertIn("inset:235px 32px 440px", evidence)
+        self.assertIn("padding-bottom:89px", evidence)
+        self.assertRegex(evidence, r"\.editorial-evidence \.editorial-media img\{[^}]*object-fit:contain")
+        self.assertRegex(evidence, r"\.editorial-evidence \.editorial-anchor\{[^}]*background:rgba\(18,22,30,\.68\)[^}]*border-radius:999px")
 
     def test_cover_title_keeps_the_phrase_after_the_comma_together(self):
         with patch.object(local_studio, "_set_page") as set_page:
@@ -248,8 +297,8 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(items[0].start_frame, 90)
         self.assertEqual(items[-1].end_frame, 142)
         self.assertTrue(all(a.end_frame == b.start_frame for a, b in zip(items, items[1:])))
-        self.assertTrue(all(len(line) <= 14 for item in items for line in item.lines))
-        self.assertIn("gte(t,3.000000)*lt(t,", items[0].enable)
+        self.assertTrue(all(len(line) <= 15 for item in items for line in item.lines))
+        self.assertEqual(items[0].enable, "gte(t,3.000000000)*lt(t,4.721000000)")
 
     def test_subtitle_wrapping_avoids_orphaned_characters(self):
         items = local_studio.subtitle_events("先拍错题发群里，周末回来接着做。", 0, 1)
@@ -258,9 +307,20 @@ class PipelineTest(unittest.TestCase):
         dialogue = "这张空白复测卷是周末给孩子做的。"
         items = local_studio.subtitle_events(dialogue + "好。", 0, 2)
         self.assertEqual(len(items[0].lines), 2)
-        self.assertTrue(all(3 <= len(line) <= 14 for line in items[0].lines))
+        self.assertTrue(all(3 <= len(line) <= 15 for line in items[0].lines))
         self.assertEqual("".join(items[0].lines), dialogue)
         self.assertEqual(items[1].lines, ("好。",))
+
+    def test_subtitle_screens_keep_short_clauses_intact(self):
+        dialogue = "错题拍照发群就归档。卡住先用问法，别报答案，再换道类似题。周末手机打印空白A4卷，没过关的下周自动复测。"
+        items = local_studio.subtitle_events(dialogue, 6.5, 16.7)
+        self.assertEqual([item.lines for item in items], [
+            ("错题拍照发群就归档。",),
+            ("卡住先用问法，别报答案，", "再换道类似题。"),
+            ("周末手机打印空白A4卷，", "没过关的下周自动复测。"),
+        ])
+        full_line = "这张空白复测卷给孩子周末重做。"
+        self.assertEqual(local_studio.subtitle_events(full_line + "好。", 0, 1)[0].lines, (full_line, "好。"))
 
     def test_v2_comparison_mg_has_fullscreen_cards_and_safe_area(self):
         script = strategy_engine.local_strategy(ProductBrief("错题管家", "小学家庭学习工具",
@@ -282,34 +342,65 @@ class PipelineTest(unittest.TestCase):
         script = strategy_engine.local_strategy(test_brief()).scripts[0]
         stills = [Path(f"{index}.png") for index in range(len(script.beats))]
         beat = script.beats[1]
-        event = local_studio.Subtitle(beat.start * local_studio.FPS, beat.end * local_studio.FPS, ("字幕",))
-        with patch.object(local_studio, "_media") as media:
-            local_studio._encode(script, stills, [(event, Path("subtitle.png"))], Path("audio.wav"), Path("out.mp4"))
+        event = local_studio.Subtitle(beat.start, beat.end, ("字幕",))
+        with tempfile.TemporaryDirectory() as directory:
+            timeline = local_studio._audio_for_script(script, "silent", {}, Path(directory))
+            self.assertEqual(timeline.duration_seconds, script.duration_seconds)
+            with patch.object(local_studio, "_media") as media:
+                local_studio._encode(script, stills, [(event, Path("subtitle.png"))], timeline, "edge", None, Path("out.mp4"))
         args = media.call_args.args
         filters = args[args.index("-filter_complex") + 1].split(";")
         self.assertIn("zoompan=z='1':", filters[1])
         self.assertIn("zoompan=z='1+", filters[0])
         self.assertIn("y='(ih-ih/zoom)*165/1920'", filters[0])
-        self.assertEqual([line for line in filters if "overlay=" in line], [filters[-1]])
-        self.assertIn(f"enable='{event.enable}'", filters[-1])
+        self.assertNotRegex(filters[2], r"(?:scale|crop|zoompan)=")
+        self.assertIn("setsar=1", filters[2])
+        self.assertEqual(args[args.index(stills[2]) - 3:args.index(stills[2]) + 1],
+                         ("-framerate", str(local_studio.FPS), "-i", stills[2]))
+        fades = [line for line in filters if "xfade=transition=fade:duration=0.25" in line]
+        self.assertEqual(len(fades), 3)
+        self.assertIn("offset=2.733333333", fades[0])
+        overlays = [line for line in filters if "overlay=" in line]
+        self.assertEqual(len(overlays), 1)
+        self.assertIn(f"enable='{event.enable}'", overlays[0])
+        self.assertTrue(any("loudnorm=I=-16:TP=-1.5:LRA=11" in line for line in filters))
+        self.assertTrue(any("volume=0.035" in line and "afade=t=in" in line and "afade=t=out" in line for line in filters))
+        self.assertTrue(any(isinstance(arg, str) and arg.startswith("aevalsrc=") for arg in args))
 
-    def test_video_mg_uses_the_next_reference_different_from_its_opening(self):
-        brief = test_brief()
+    def test_render_manifest_and_mg_follow_voice_timing_and_visual_roles(self):
+        brief = ProductBrief.from_json(EXAMPLE.read_text())
         report = strategy_engine.local_strategy(brief)
-        assets = [("notebook", "image-1"), ("copy", "image-1"), ("printer", "image-2"), ("desk", "image-3")]
+        script = report.scripts[0]
+        # Move the comparison beat away from index 1 to catch positional routing.
+        report.scripts[0] = replace(script, beats=[script.beats[i] for i in (0, 2, 1, 3)])
+        assets = [("notebook", "image-1"), ("printer", "image-2"), ("desk", "image-3")]
+        rate = local_studio.SAMPLE_RATE
+        voice = b"\x00\x08" * round(rate * 1.2)
         playwright = MagicMock()
         with tempfile.TemporaryDirectory() as directory, \
              patch.dict("sys.modules", {"playwright.sync_api": Mock(Error=RuntimeError, sync_playwright=playwright)}), \
+             patch.dict("os.environ", {}, clear=True), \
              patch.object(local_studio.shutil, "which", return_value="tool"), \
              patch.object(local_studio, "_photo_assets", return_value=assets), \
-             patch.object(local_studio, "_audio_for_script", return_value=(Path("audio.wav"), [])), \
-             patch.object(local_studio, "_cover"), patch.object(local_studio, "_still"), \
+             patch.object(local_studio, "_synthesize_voice", return_value=voice), \
+             patch.object(local_studio, "_cover"), patch.object(local_studio, "_still") as still, \
+             patch.object(local_studio, "_subtitle"), \
              patch.object(local_studio, "comparison_mg_html", wraps=local_studio.comparison_mg_html) as mg, \
              patch.object(local_studio, "_encode", side_effect=lambda *args: args[-1].touch()), \
-             patch.object(local_studio, "_verify_video", return_value=0), patch.object(local_studio, "_media"):
-            result = local_studio.render_videos(brief, report, Path(directory), tts="silent")
-        self.assertEqual(result.status, "rendered", result.message)
-        self.assertEqual([call.args[1] for call in mg.call_args_list], ["image-2", "image-2", "image-3"])
+             patch.object(local_studio, "_verify_video", side_effect=lambda _path, duration: (123, duration)), \
+             patch.object(local_studio, "_media") as media:
+            result = local_studio.render_videos(brief, report, Path(directory), tts="edge")
+            self.assertEqual(result.status, "rendered", result.message)
+            records = json.loads((Path(directory) / "videos/manifest.json").read_text())["videos"]
+        self.assertEqual([call.args[1] for call in mg.call_args_list], ["image-2"] * 3)
+        self.assertEqual([(call.args[5], call.args[2]) for call in still.call_args_list[:3]],
+                         [(0, "image-1"), (1, "image-2"), (3, "image-3")])
+        self.assertAlmostEqual(float(media.call_args_list[1].args[5]), 2.05)
+        for record in records:
+            self.assertEqual(record["tts"], "edge")
+            self.assertEqual(record["duration_seconds"], 5.9)
+            self.assertEqual(record["max_gap_seconds"], 0.35)
+            self.assertEqual(record["shot_durations"], [1.45, 1.45, 1.45, 1.55])
 
     def test_editorial_still_uses_one_document_and_keeps_the_anchor_at_the_top(self):
         script = strategy_engine.local_strategy(test_brief()).scripts[0]
@@ -319,7 +410,7 @@ class PipelineTest(unittest.TestCase):
         self.assertEqual(html, local_studio.editorial_layers("产品", "", script, 0))
         self.assertEqual(html.count("<!doctype html>"), 1)
         self.assertIn("padding:165px 140px 340px 115px", html)
-        self.assertIn('class="editorial-anchor">家长真实痛点</div>', html)
+        self.assertIn('class="editorial-anchor">真实痛点</div>', html)
 
     def test_v2_editorial_layers_and_fullwidth_cover_punctuation(self):
         script = strategy_engine.local_strategy(test_brief()).scripts[0]

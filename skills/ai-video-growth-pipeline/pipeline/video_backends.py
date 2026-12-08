@@ -29,18 +29,34 @@ class BackendResult:
 
 
 def _clip_windows(duration: int, backend: str) -> list[tuple[int, int]]:
-    if backend == "kling":
-        return [(0, 5), (5, 15)] if duration == 15 else [(0, 10), (10, 20), (20, 30)]
-    return [(start, start + 15) for start in range(0, duration, 15)]
+    if backend == "kling" and duration == 15:
+        return [(0, 5), (5, 15)]
+    step = 10 if backend == "kling" else 15
+    return [(start, min(start + step, duration)) for start in range(0, duration, step)]
 
 
-def _clip_prompt(script: VideoScript, start: int, end: int, *, keep_dialogue: bool = True) -> str:
-    if keep_dialogue and start == 0 and end == script.duration_seconds:
+def _clip_dialogue(beat, start: int, end: int) -> str:
+    text = beat.dialogue
+    stops = [match.end() for match in re.finditer(r"[，。？！；]", text) if match.end() < len(text)]
+
+    def boundary(second):
+        estimated = len(text) * (second - beat.start) / (beat.end - beat.start)
+        return min(stops, key=lambda stop: abs(stop - estimated)) if stops else round(estimated)
+
+    return text[boundary(start) if start > beat.start else 0:boundary(end) if end < beat.end else len(text)]
+
+
+def _clip_prompt(script: VideoScript, start: int, end: int, *, keep_dialogue: bool = True,
+                 render_duration: int | None = None) -> str:
+    if keep_dialogue and start == 0 and end == script.duration_seconds and render_duration in (None, end - start):
         return script.prompt.to_prompt_text()
     beats = [replace(beat, start=max(start, beat.start) - start, end=min(end, beat.end) - start,
-                     dialogue=beat.dialogue if keep_dialogue else "后期按主脚本配音")
+                     dialogue=_clip_dialogue(beat, start, end) if keep_dialogue else "后期按主脚本配音")
              for beat in script.beats if beat.start < end and beat.end > start]
-    basic = re.sub(r"\d+\s*秒", f"{end - start} 秒", script.prompt.basic_attributes.split("可分为")[0], count=1)
+    duration = render_duration or (end - start)
+    basic = re.sub(r"\d+\s*秒", f"{duration} 秒", script.prompt.basic_attributes.split("可分为")[0], count=1)
+    if duration > end - start:
+        basic += f" {end - start} 秒后保留尾镜，留作剪辑余量，停止口播。"
     if start:
         basic += " 本片段承接上一段，沿用人物、衣着、用光与物件位置。"
     if not keep_dialogue:
@@ -77,7 +93,7 @@ def _jimeng(brief: ProductBrief, report: StrategyReport, out_dir: Path) -> Backe
         files.append(main)
         entry = {"title": script.title, "duration_seconds": script.duration_seconds,
                  "prompt_file": str(main.relative_to(out_dir)), "clips": []}
-        if script.duration_seconds == 30:
+        if script.duration_seconds > 15:
             for part, (start, end) in enumerate(_clip_windows(script.duration_seconds, "ark_seedance"), 1):
                 clip = directory / f"{stem}_part_{part:02d}.txt"
                 clip.write_text(_clip_prompt(script, start, end) + "\n", encoding="utf-8")
@@ -89,7 +105,7 @@ def _jimeng(brief: ProductBrief, report: StrategyReport, out_dir: Path) -> Backe
              "- [ ] 对照真实产品外观与首镜构图，确认产品在 0–3 秒视觉居中。",
              "- [ ] 裁掉姓名、校名、真实群聊、联系方式、可定位背景及未经授权的人脸。",
              "- [ ] 同一个人、同一套衣着、同一产品颜色与比例延续到所有片段。",
-             "- [ ] 30 秒稿分两段时，沿用前段尾帧作后段起点，保持构图、手势和光向。",
+             "- [ ] 分两段生成时，沿用首段尾帧作后段起点，保持构图、手势和光向。",
              "", "## 简报素材", ""]
     lines.extend(f"- [ ] {item['role']} · {item['file']} · {item['status']}" for item in assets)
     if not assets:
@@ -147,10 +163,11 @@ def _cloud(backend: str, report: StrategyReport, out_dir: Path) -> BackendResult
     tasks = []
     for index, script in enumerate(report.scripts, 1):
         for start, end in _clip_windows(script.duration_seconds, backend):
-            prompt = _clip_prompt(script, start, end, keep_dialogue=ark)
+            render_duration = 15 if ark else end - start
+            prompt = _clip_prompt(script, start, end, keep_dialogue=ark, render_duration=render_duration)
             if ark:
                 payload = {"model": model, "content": [{"type": "text", "text": prompt}],
-                           "ratio": "9:16", "duration": end - start}
+                           "ratio": "9:16", "duration": render_duration}
             else:
                 payload = {"model_name": model, "prompt": prompt, "duration": str(end - start),
                            "aspect_ratio": "9:16", "mode": "pro"}
@@ -170,6 +187,8 @@ def _cloud(backend: str, report: StrategyReport, out_dir: Path) -> BackendResult
                                      [ledger] if ledger.exists() else [])
             task = {"script_index": index, "start": start, "end": end, "task_id": value,
                     "request_fingerprint": fingerprint}
+            if render_duration != end - start:
+                task["generated_duration_seconds"] = render_duration
             tasks.append(task)
             known[fingerprint] = task
             # Persist each accepted task before sending the next billable request.
@@ -183,13 +202,13 @@ def _cloud(backend: str, report: StrategyReport, out_dir: Path) -> BackendResult
 
 
 def run_backend(name: str, brief: ProductBrief, report: StrategyReport, out_dir: Path, *, tts: str = "auto",
-                cover_style: str = "editorial") -> BackendResult:
+                cover_style: str = "editorial", bgm: Path | None = None) -> BackendResult:
     if name == "jimeng_prompt_pack":
         return _jimeng(brief, report, out_dir)
     if name == "local_jc_studio":
         from .local_studio import render_videos
 
-        return render_videos(brief, report, out_dir, tts=tts, cover_style=cover_style)
+        return render_videos(brief, report, out_dir, tts=tts, cover_style=cover_style, bgm=bgm)
     if name in ("ark_seedance", "kling"):
         return _cloud(name, report, out_dir)
     raise ValueError(f"未知视频后端：{name}")

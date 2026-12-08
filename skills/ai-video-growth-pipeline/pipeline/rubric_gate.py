@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from .models import JsonModel, ProductBrief, StrategyReport, json_text
+from .models import VISUAL_ROLES, JsonModel, ProductBrief, StrategyReport, json_text
 from .strategy_engine import local_strategy, storyboard_text
 
 
@@ -191,6 +191,11 @@ def assess(brief: ProductBrief, report: StrategyReport) -> Assessment:
              "脚本未对准主攻人群、报告场景或可追溯买点"),
             (not any(theme in script.to_json() for theme in themes), "脚本使用了已拦截题材"),
         ], issues, label)
+        if len(script.beats) == len(VISUAL_ROLES):
+            record(MATCH, [
+                (tuple(beat.visual_role for beat in script.beats) == VISUAL_ROLES, "四幕缺少对应的声画角色"),
+                (bool(re.search(r"评论区留[^，。]+，领[^。！？]+", script.beats[-1].dialogue)), "末幕缺少可执行的评论口令"),
+            ], issues, label)
         record(REALISM, _realism_checks(script), issues, label)
         record(COMPLIANCE, [(not _redline(script.to_dict(), supported), "含极限词、无出处数字或可识别隐私")],
                issues, label)
@@ -223,7 +228,7 @@ def evaluate(brief: ProductBrief, draft: StrategyReport) -> tuple[StrategyReport
         if script.audience != revised.audience.primary.name or script.scene not in {s.name for s in revised.scenes} or (
                 script.buy_point not in {p.buy_point for p in revised.sell_to_buy}):
             issues = issues | {MATCH}
-        if {MATCH, COMPLIANCE} & issues:
+        if {MATCH, COMPLIANCE} & issues or (issues and script.duration_seconds != backup.duration_seconds):
             scene = next((s.name for s in revised.scenes if s.name == backup.scene), revised.scenes[0].name)
             buy_point = next((p.buy_point for p in revised.sell_to_buy if p.buy_point == backup.buy_point),
                              revised.sell_to_buy[0].buy_point)

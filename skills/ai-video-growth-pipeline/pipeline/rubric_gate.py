@@ -117,15 +117,23 @@ def public_brief(brief: ProductBrief, *, keep_references: bool = False) -> Produ
 
 def _opening_checks(script) -> list[tuple[bool, str]]:
     opening = script.beats[0]
-    spoken = re.sub(r"[\W_]", "", opening.dialogue)
+    first_phrase = re.split(r"[，。？！；,.?!;]", opening.dialogue, maxsplit=1)[0]
+    spoken = re.sub(r"[\W_]", "", first_phrase if script.uses_direct_timeline else opening.dialogue)
+    lengths = [len(re.sub(r"[\W_]", "", beat.dialogue)) for beat in script.beats]
+    if script.uses_direct_timeline:
+        # The 30-second windows are for picture planning. Voiced shots follow the recorded narration.
+        dialogue_fits = sum(lengths) / 5 + 1.35 <= 45
+    else:
+        dialogue_fits = all(length <= (beat.end - beat.start) * 5
+                            for beat, length in zip(script.beats, lengths, strict=True))
     return [
         (script.product_in_center_0_3s and bool(re.search(r"(?:产品|手机|物件|包装|屏幕).{0,12}(?:居中|正中央|画面中心|中轴|视觉重心)", opening.visual_action))
          and not re.search(r"(?:没有|没|不|未)(?:把|让|放)?(?:产品)?居中", opening.visual_action),
          "0–3s 缺少可核验的产品居中动作"),
         (4 <= len(spoken) <= 15 and not re.match(r"大家好|今天|欢迎|我是|这款产品", spoken),
          "0–3s 需要直接开口的短钩子"),
-        (all(beat.visual_action.strip() and 0 < len(re.sub(r"[\W_]", "", beat.dialogue)) <= (beat.end - beat.start) * 5
-             for beat in script.beats), "分段缺少可执行动作或口播超出该段时长"),
+        (dialogue_fits and all(lengths) and all(beat.visual_action.strip() for beat in script.beats),
+         "分段缺少可执行动作或口播超出对应时长预算"),
     ]
 
 
@@ -191,12 +199,24 @@ def assess(brief: ProductBrief, report: StrategyReport) -> Assessment:
              "脚本未对准主攻人群、报告场景或可追溯买点"),
             (not any(theme in script.to_json() for theme in themes), "脚本使用了已拦截题材"),
         ], issues, label)
-        expected_roles = SCRIPT_ROLES.get(script.duration_seconds)
+        expected_roles = SCRIPT_ROLES.get(script.duration_seconds) if script.duration_seconds != 30 or script.uses_direct_timeline else None
         if expected_roles:
             roles = tuple(beat.visual_role for beat in script.beats)
             record(MATCH, [
                 (roles == expected_roles or (script.duration_seconds == 25 and not any(roles)), "分镜缺少对应的声画角色"),
                 (bool(re.search(r"评论区留[^，。]+，领[^。！？]+", script.beats[-1].dialogue)), "末幕缺少可执行的评论口令"),
+            ], issues, label)
+        if script.uses_direct_timeline:
+            opening, comparison, workflow, result, close = script.beats
+            record(MATCH, [
+                ("三个" in opening.dialogue and "直接" in opening.dialogue and "真正的坑" in comparison.dialogue,
+                 "开场缺少三个明确问题或旧做法的原因"),
+                (re.search(r"一(?:不用|解决).+二(?:不用|解决)", workflow.dialogue) and
+                 re.match(r"三(?:不怕|解决)", result.dialogue) and "解放" in close.dialogue,
+                 "口播未按一、二、三交代解决方案并说清谁得到解放"),
+                ([len(beat.value_capsule) for beat in script.beats] == [2, 2, 1, 1, 1] and
+                 all(value.strip() for beat in script.beats for value in beat.value_capsule),
+                 "五幕缺少直白价值标牌"),
             ], issues, label)
         record(REALISM, _realism_checks(script), issues, label)
         record(COMPLIANCE, [(not _redline(script.to_dict(), supported), "含极限词、无出处数字或可识别隐私")],
@@ -230,7 +250,8 @@ def evaluate(brief: ProductBrief, draft: StrategyReport) -> tuple[StrategyReport
         if script.audience != revised.audience.primary.name or script.scene not in {s.name for s in revised.scenes} or (
                 script.buy_point not in {p.buy_point for p in revised.sell_to_buy}):
             issues = issues | {MATCH}
-        if {MATCH, COMPLIANCE} & issues or (issues and script.duration_seconds != backup.duration_seconds):
+        if ({MATCH, COMPLIANCE} & issues or (HOOK in issues and script.uses_direct_timeline) or
+                (issues and script.timeline != backup.timeline)):
             scene = next((s.name for s in revised.scenes if s.name == backup.scene), revised.scenes[0].name)
             buy_point = next((p.buy_point for p in revised.sell_to_buy if p.buy_point == backup.buy_point),
                              revised.sell_to_buy[0].buy_point)

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 from pipeline import cli, local_studio, report_renderer, strategy_engine, video_backends
-from pipeline.models import HOOKS, TEMPLATES, ModularVideoPrompt, ProductBrief, StrategyReport
+from pipeline.models import HOOKS, TEMPLATES, Beat, ModularVideoPrompt, ProductBrief, StrategyReport
 from pipeline.rubric_gate import evaluate
 from pipeline.publish_pack import build_publish_meta, validate_publish_meta
 
@@ -37,9 +37,9 @@ class PipelineTest(unittest.TestCase):
             "05_content_matrix", "06_scripts",
         ])
         self.assertEqual([(s.template, s.duration_seconds) for s in report.scripts],
-                         [("痛点型", 24), ("机制促销型", 24), ("场景型", 24)])
+                         [("痛点型", 30), ("机制促销型", 24), ("场景型", 24)])
         self.assertEqual([beat.timecode for beat in report.scripts[0].beats],
-                         ["0-3s", "3-7s", "7-13s", "13-18s", "18-24s"])
+                         ["0-4s", "4-9s", "9-17s", "17-23s", "23-30s"])
         self.assertIn("打印", report.sell_to_buy[2].buy_point)
         points = report.selling_points_5d
         self.assertTrue(points.effect.endswith("。"))
@@ -57,9 +57,29 @@ class PipelineTest(unittest.TestCase):
         for script in data["06_scripts"]:
             for beat in script["beats"]:
                 del beat["visual_role"]
+                beat.pop("value_capsule", None)
         legacy = StrategyReport.from_dict(data)
         self.assertTrue(all(not beat.visual_role for script in legacy.scripts for beat in script.beats))
         self.assertTrue(evaluate(brief, legacy)[1].passed)
+
+    def test_legacy_15_and_30_second_plans_keep_their_original_timecodes(self):
+        brief = test_brief()
+        report = strategy_engine.local_strategy(brief)
+        original = report.scripts[0]
+        for windows in (((0, 3), (3, 8), (8, 15)), ((0, 3), (3, 8), (8, 15), (15, 22), (22, 30))):
+            with self.subTest(duration=windows[-1][1]):
+                beats = [Beat(start, end, "卡住了吗？" if index == 0 else "用这一步接着做。", original.beats[0].visual_action)
+                         for index, (start, end) in enumerate(windows)]
+                legacy = replace(original, duration_seconds=windows[-1][1], beats=beats)
+                legacy.prompt = strategy_engine.make_prompt(legacy, strategy_engine.category_for(brief), brief)
+                data = replace(report, scripts=[legacy, *report.scripts[1:]]).to_dict()
+                for beat in data["06_scripts"][0]["beats"]:
+                    beat.pop("value_capsule", None)
+                    del beat["visual_role"]
+                restored = StrategyReport.from_dict(data)
+                checked, score = evaluate(brief, restored)
+                self.assertEqual((score.round1_score, score.round2_score), (100, 100))
+                self.assertEqual(checked.scripts[0], legacy)
 
     def test_other_multistep_workflows_get_a_dedicated_demo_in_the_pain_script(self):
         brief = ProductBrief("交接助手", "办公软件", selling_points=[
@@ -67,13 +87,20 @@ class PipelineTest(unittest.TestCase):
         ])
         report, score = evaluate(brief, strategy_engine.local_strategy(brief))
         self.assertTrue(score.passed)
-        self.assertEqual(score.round2_score, 100)
+        self.assertEqual((score.round1_score, score.round2_score), (100, 100))
         pain = report.scripts[0]
-        self.assertEqual(len(pain.beats), 5)
+        self.assertEqual((pain.duration_seconds, len(pain.beats)), (30, 5))
+        self.assertIn("交接助手，直接解决", pain.beats[0].dialogue)
+        self.assertIn("三个麻烦", pain.beats[0].dialogue)
         self.assertEqual(pain.beats[2].visual_role, "workflow_demo")
-        self.assertIn("上传交接记录", pain.beats[2].dialogue)
+        self.assertRegex(pain.beats[2].dialogue, r"一解决[^；]+上传交接记录；二解决.+补齐当班事项")
         self.assertEqual(pain.beats[3].visual_role, "result_evidence")
-        self.assertIn("导出交接清单", pain.beats[3].dialogue)
+        self.assertRegex(pain.beats[3].dialogue, r"三解决.+确认后导出交接清单")
+        self.assertIn("解放", pain.beats[4].dialogue)
+        for index, expected in ((0, "交接助手"), (2, "① 上传交接记录 · ② 补齐当班事项"),
+                                (3, "③ 确认后导出交接清单"), (4, "解放")):
+            self.assertIn(expected, local_studio.editorial_layers(brief.product_name, "", pain, index))
+        self.assertIn("真正的坑", local_studio.comparison_mg_html(pain))
 
     def test_matrix_recommends_all_combinations_and_blocks_mismatch(self):
         brief = replace(test_brief(), competitor_references=["竞品开头套重生梗"])
@@ -261,8 +288,17 @@ class PipelineTest(unittest.TestCase):
         brief = ProductBrief.from_json(EXAMPLE.read_text())
         report, score = evaluate(brief, strategy_engine.local_strategy(brief))
         self.assertTrue(score.passed)
-        self.assertEqual(score.round2_score, 100)
-        for script in report.scripts:
+        self.assertEqual((score.round1_score, score.round2_score), (100, 100))
+        pain = report.scripts[0]
+        self.assertEqual([beat.dialogue for beat in pain.beats], [
+            "每晚帮娃手抄错题，考试同一道题还是错？这个 AI 错题本，直接帮家长解决三个老大难。",
+            "手抄本真正的坑，是题目和答案写在一起，娃看一眼以为会了，其实根本没独立重做。",
+            "用 AI 错题本，一不用手抄，错题拍进群自动建档；二不用发火，卡住不直接报答案，只给家长提问话术和同类变式题。",
+            "三不怕考前忘，周末手机一点，打印机直出空白A4重做卷，做对打勾，没过关自动滚进下周复测。",
+            "AI 错题本不是替娃抄答案，是把家长从手抄排版里，直接解放出来。家有小学娃，评论区留年级+错题，领思路。",
+        ])
+        self.assertNotRegex("".join(beat.dialogue for beat in pain.beats), r"最|第一|彻底|100\s*[%％]")
+        for script in report.scripts[1:]:
             with self.subTest(script=script.template):
                 self.assertEqual([beat.visual_role for beat in script.beats],
                                  ["pain_scene", "comparison_mg", "workflow_demo", "result_evidence", "lifestyle_cta"])
@@ -276,8 +312,23 @@ class PipelineTest(unittest.TestCase):
                     self.assertIn(action, script.beats[3].dialogue)
                 self.assertIn("评论区留", script.beats[-1].dialogue)
                 self.assertIn("年级+错题", script.beats[-1].dialogue)
-        self.assertEqual(report.scripts[0].beats[0].dialogue, "错题抄了，怎么还错？")
-        self.assertIn("AI 错题管家", report.scripts[0].beats[1].dialogue)
+
+    def test_direct_value_gate_repairs_a_missing_numbered_benefit_and_excess_narration(self):
+        brief = ProductBrief.from_json(EXAMPLE.read_text())
+        report = strategy_engine.local_strategy(brief)
+        original = report.scripts[0]
+        for index, replacement in ((2, "用 AI 错题本，一不用手抄，错题拍进群自动建档。"),
+                                   (1, original.beats[1].dialogue * 4)):
+            with self.subTest(index=index):
+                beats = [replace(beat, dialogue=replacement) if i == index else beat
+                         for i, beat in enumerate(original.beats)]
+                prompt = replace(original.prompt, storyboard_and_dialogue=strategy_engine.storyboard_text(beats))
+                draft = replace(report, scripts=[replace(original, beats=beats, prompt=prompt), *report.scripts[1:]])
+                fixed, score = evaluate(brief, draft)
+                self.assertLess(score.round1_score, 100)
+                self.assertEqual(score.round2_score, 100)
+                self.assertTrue(score.passed)
+                self.assertEqual(fixed.scripts[0].beats, original.beats)
 
     def test_real_narration_controls_shots_and_subtitles(self):
         rate = local_studio.SAMPLE_RATE
@@ -311,25 +362,45 @@ class PipelineTest(unittest.TestCase):
                          [assets[0][1], assets[2][1], "", assets[2][1], assets[3][1]])
         legacy[1] = ("printer", "")
         self.assertEqual(local_studio._photo_for_beat(legacy, script.beats[3]), "")
-        self.assertIn("真实痛点", local_studio.editorial_layers("错题管家", "image-1", script, 0))
-        self.assertIn("评论区留【年级+错题】领思路", local_studio.editorial_layers("错题管家", "image-3", script, 4))
+
+    def test_mistake_book_opening_and_cta_use_direct_capsules(self):
+        script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
+        opening = local_studio.editorial_layers("错题管家", "image-1", script, 0)
+        self.assertIn('data-safe-top="168"', opening)
+        self.assertIn("padding:168px 140px 340px 115px", opening)
+        self.assertRegex(opening, r"\.editorial-value\{[^}]*background:rgba[^}]*border-radius")
+        self.assertRegex(opening, r"\.editorial-pain \.editorial-value\{[^}]*padding:18px 34px[^}]*border-radius:24px")
+        self.assertRegex(opening, r"\.editorial-value-main\{[^}]*color:#F6D27A")
+        self.assertRegex(opening, r"\.editorial-value-sub\{[^}]*color:#fff")
+        self.assertIn("别再帮娃手抄错题了", opening)
+        self.assertIn("AI 错题本直接解决 3 个老大难", opening)
+        self.assertIn(".editorial-pain .editorial-media{margin-top:30px}", opening)
+        self.assertLess(opening.index('class="editorial-value"'), opening.index('class="editorial-media"'))
+        close = local_studio.editorial_layers("错题管家", "image-3", script, 4)
+        self.assertIn("省掉手抄 + 科学复测 = 解放家长", close)
+        self.assertIn("评论区留【年级+错题】领思路", close)
+        for html in (opening, close):
+            self.assertNotIn('class="editorial-core"', html)
+            self.assertNotIn("真实痛点", html)
+            self.assertNotIn("找题", html)
 
     def test_workflow_and_evidence_leave_the_entire_photo_clear(self):
         script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
         for index, asset, label in (
-            (2, "02_phone_group_archive.jpg", "拍照发群自动建档"),
-            (3, "02_printer_blank_a4.jpg", "周末直出空白卷"),
+            (2, "02_phone_group_archive.jpg", "① 拍进群自动建档 · ② 不泄答案给话术"),
+            (3, "02_printer_blank_a4.jpg", "③ 周末直出空白 A4 卷 · 没过关自动复测"),
         ):
             with self.subTest(asset=asset):
                 html = local_studio.editorial_layers("错题管家", asset, script, index)
-                self.assertIn(f'class="editorial-anchor">{label}</div>', html)
+                self.assertIn(f'class="editorial-value">{label}</div>', html)
                 self.assertNotIn('class="editorial-core"', html)
                 self.assertIn('<main class="editorial editorial-evidence"', html)
                 self.assertIn(f'<img src="{asset}"', html)
-                self.assertIn("inset:235px 32px 440px", html)
-                self.assertIn("padding-bottom:89px", html)
-                self.assertRegex(html, r"\.editorial-evidence \.editorial-media img\{[^}]*object-fit:contain")
-                self.assertRegex(html, r"\.editorial-evidence \.editorial-anchor\{[^}]*background:rgba\(18,22,30,\.68\)[^}]*border-radius:999px")
+                self.assertIn("margin:8px -108px 0 -83px", html)
+                self.assertIn("padding-bottom:529px", html)
+                self.assertRegex(html, r"\.editorial-evidence \.editorial-media img[^\{]*\{[^}]*object-fit:contain")
+                self.assertRegex(html, r"\.editorial-value\{[^}]*border-radius:999px")
+                self.assertLess(html.index('class="editorial-value"'), html.index('class="editorial-media"'))
 
     def test_cover_title_keeps_the_phrase_after_the_comma_together(self):
         with patch.object(local_studio, "_set_page") as set_page:
@@ -368,21 +439,27 @@ class PipelineTest(unittest.TestCase):
         full_line = "这张空白复测卷给孩子周末重做。"
         self.assertEqual(local_studio.subtitle_events(full_line + "好。", 0, 1)[0].lines, (full_line, "好。"))
 
-    def test_v2_comparison_mg_has_fullscreen_cards_and_safe_area(self):
-        script = strategy_engine.local_strategy(ProductBrief("错题管家", "小学家庭学习工具",
-                                                            selling_points=["错题复测"])).scripts[0]
+        script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
+        closing_items = local_studio.subtitle_events(script.beats[-1].dialogue, 0, 3)
+        self.assertIn("直接解放出来。", [line for item in closing_items for line in item.lines])
+
+    def test_comparison_mg_has_direct_titles_fullscreen_cards_and_safe_area(self):
+        script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
         html = local_studio.comparison_mg_html(script)
         self.assertNotIn("mg-caption", html)
         self.assertNotIn(script.beats[1].dialogue, html)
-        self.assertIn('data-safe-top="150"', html)
+        self.assertIn('data-safe-top="168"', html)
         self.assertIn('data-safe-right="145"', html)
-        self.assertIn("padding:170px 145px 340px 125px", html)
+        self.assertIn("padding:168px 145px 340px 125px", html)
         self.assertIn(".mg-icon,.mg-broll{height:300px;flex:none;margin-bottom:36px}", html)
         self.assertIn('data-safe-bottom="320"', html)
         self.assertEqual(html.count('<section class="mg-card'), 2)
         self.assertIn("background:#050505", html)
         self.assertIn("#F6D27A", html)
         self.assertIn("<svg", html)
+        self.assertIn("<span>为什么手抄没用？</span><span>带答案看一眼，根本没重做</span>", html)
+        for keyword, detail in (("手抄本", "费时间，娃扫一眼就忘"), ("AI 错题本", "3 秒建档，直出空白卷")):
+            self.assertIn(f'<strong class="mg-keyword">{keyword}</strong><small class="mg-sub">{detail}</small>', html)
 
     def test_mg_encodes_at_original_scale_with_one_timed_subtitle(self):
         script = strategy_engine.local_strategy(ProductBrief.from_json(EXAMPLE.read_text())).scripts[0]
@@ -398,7 +475,7 @@ class PipelineTest(unittest.TestCase):
         filters = args[args.index("-filter_complex") + 1].split(";")
         self.assertIn("zoompan=z='1':", filters[1])
         self.assertIn("zoompan=z='1+", filters[0])
-        self.assertIn("y='(ih-ih/zoom)*165/1920'", filters[0])
+        self.assertIn("y='(ih-ih/zoom)*168/1920'", filters[0])
         for index in (2, 3):
             self.assertNotRegex(filters[index], r"(?:scale|crop|zoompan)=")
             self.assertIn("setsar=1", filters[index])
@@ -406,7 +483,7 @@ class PipelineTest(unittest.TestCase):
                              ("-framerate", str(local_studio.FPS), "-i", stills[index]))
         fades = [line for line in filters if "xfade=transition=fade:duration=0.25" in line]
         self.assertEqual(len(fades), 4)
-        self.assertIn("offset=2.733333333", fades[0])
+        self.assertIn("offset=3.733333333", fades[0])
         overlays = [line for line in filters if "overlay=" in line]
         self.assertEqual(len(overlays), 1)
         self.assertIn(f"enable='{event.enable}'", overlays[0])
@@ -458,14 +535,15 @@ class PipelineTest(unittest.TestCase):
         html = page.set_content.call_args.args[0]
         self.assertEqual(html, local_studio.editorial_layers("产品", "", script, 0))
         self.assertEqual(html.count("<!doctype html>"), 1)
-        self.assertIn("padding:165px 140px 340px 115px", html)
-        self.assertIn('class="editorial-anchor">真实痛点</div>', html)
+        self.assertIn("padding:168px 140px 340px 115px", html)
+        self.assertIn('class="editorial-value"', html)
+        self.assertIn("用产品，", html)
 
     def test_v2_editorial_layers_and_fullwidth_cover_punctuation(self):
         script = strategy_engine.local_strategy(test_brief()).scripts[0]
         html = local_studio.editorial_layers("产品", "", script, 0)
-        self.assertIn("writing-mode:vertical-rl", html)
-        self.assertIn("data-safe-top=\"160\"", html)
+        self.assertNotIn("writing-mode:vertical-rl", html)
+        self.assertIn("data-safe-top=\"168\"", html)
         self.assertEqual(local_studio.normalize_fullwidth_punctuation("真的吗?!"), "真的吗？！")
 
     def test_v2_publish_meta_titles_tags_and_gate(self):

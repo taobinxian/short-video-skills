@@ -20,12 +20,13 @@ from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
 from .models import Beat, ProductBrief, StrategyReport, VideoScript, image_data_uri, json_text, write_json
+from .strategy_engine import MISTAKE_BOOK_COMPARISON
 from .video_backends import BackendResult, SLUGS
 
 
 FPS = 30
 WIDTH, HEIGHT = 1080, 1920
-EDITORIAL_TOP = 165
+EDITORIAL_TOP = 168
 SUBTITLE_BASELINE = 1560
 SUBTITLE_MAX_HEIGHT = 161
 SAMPLE_RATE = 48000
@@ -49,16 +50,24 @@ def normalize_fullwidth_punctuation(text: str) -> str:
 
 def comparison_mg_html(script: VideoScript, reference_uri: str = "") -> str:
     """返回第二转折段使用的 1080×1920 黑底双卡切镜。"""
-    family = "错题" in script.to_json() or "复测" in script.to_json()
-    title_left, title_right = ("手抄错题", "空白复测") if family else ("旧做法", "新做法")
-    keyword_left, keyword_right = ("手抄", "直出") if family else ("旧法", "直做")
-    subtitle_left, subtitle_right = ("容易照着答案抄", "留白给孩子重做") if family else ("步骤容易断", "结果能复核")
+    comparison = next((beat for beat in script.beats if beat.visual_role == "comparison_mg"), script.beats[1])
+    title = tuple(comparison.value_capsule) or ("旧做法卡在哪？", "用产品把结果做出来")
+    if title == MISTAKE_BOOK_COMPARISON:
+        keyword_left, keyword_right = "手抄本", "AI 错题本"
+        subtitle_left, subtitle_right = "费时间，娃扫一眼就忘", "3 秒建档，直出空白卷"
+    else:
+        keyword_left, keyword_right = "旧做法", "新做法"
+        output = next((beat.value_capsule[0].removeprefix("③ ") for beat in script.beats
+                       if beat.visual_role == "result_evidence" and beat.value_capsule), "")
+        subtitle_left, subtitle_right = "卡住要回头补", output or "操作结果能核对"
+    title_html = "".join(f"<span>{escape(line)}</span>" for line in title)
     icon = '<svg class="mg-icon" viewBox="0 0 96 96" aria-hidden="true"><path d="M20 24h56v48H20zM30 16h36M32 40h32M32 54h20"/><circle cx="68" cy="68" r="10"/></svg>'
     image = f'<img class="mg-broll" src="{escape(reference_uri)}" alt="画中画产品参考图">' if reference_uri else '<div class="mg-broll placeholder">产品画面</div>'
     return _document(f"""
 body{{width:1080px;height:1920px;background:#050505;color:#fff;overflow:hidden}}
-.mg{{position:relative;width:100%;height:100%;padding:170px 145px 340px 125px;display:flex;flex-direction:column;align-items:center}}
-.mg-title{{margin:0 0 110px;text-align:center;font:900 72px/1.16 {SERIF};letter-spacing:2px}}
+.mg{{position:relative;width:100%;height:100%;padding:168px 145px 340px 125px;display:flex;flex-direction:column;align-items:center}}
+.mg-title{{max-width:100%;margin:0 0 110px;padding:16px 28px;background:rgba(32,35,44,.78);border-radius:34px;
+text-align:center;font:900 58px/1.18 {SERIF};letter-spacing:1px;overflow-wrap:anywhere}}
 .mg-title span{{display:block}}.mg-title span:first-child{{color:{WARM_YELLOW}}}.mg-title span:last-child{{color:#fff}}
 .mg-cards{{display:flex;gap:30px;width:100%;justify-content:center}}
 .mg-card{{width:390px;height:740px;border-radius:34px;background:linear-gradient(160deg,#252525,#111);padding:34px 28px;display:flex;flex-direction:column;align-items:center;box-shadow:0 18px 48px #0008;overflow:hidden}}
@@ -66,50 +75,55 @@ body{{width:1080px;height:1920px;background:#050505;color:#fff;overflow:hidden}}
 .mg-icon,.mg-broll{{height:300px;flex:none;margin-bottom:36px}}
 .mg-icon{{width:126px;fill:none;stroke:{WARM_YELLOW};stroke-width:5;filter:drop-shadow(0 0 14px #f6d27a88)}}
 .mg-broll{{width:330px;object-fit:cover;border-radius:22px}}.placeholder{{display:grid;place-items:center;background:#333;color:#aaa;font-size:25px}}
-.mg-keyword{{font:900 88px/1 {SERIF};letter-spacing:2px}}.mg-sub{{margin-top:24px;color:#ddd;font-size:31px;line-height:1.3;text-align:center}}
-""", f'<main class="mg" data-safe-top="150" data-safe-right="145" data-safe-bottom="320"><h1 class="mg-title"><span>{escape(title_left)}</span><span>{escape(title_right)}</span></h1><div class="mg-cards"><section class="mg-card">{icon}<strong class="mg-keyword">{escape(keyword_left)}</strong><small class="mg-sub">{escape(subtitle_left)}</small></section><section class="mg-card right">{image}<strong class="mg-keyword">{escape(keyword_right)}</strong><small class="mg-sub">{escape(subtitle_right)}</small></section></div></main>')
+.mg-keyword{{font:900 62px/1 {SERIF};letter-spacing:1px}}.mg-sub{{margin-top:24px;color:#fff;font-size:31px;line-height:1.3;text-align:center;overflow-wrap:anywhere}}
+""", f'<main class="mg" data-safe-top="168" data-safe-right="145" data-safe-bottom="320"><h1 class="mg-title">{title_html}</h1><div class="mg-cards"><section class="mg-card">{icon}<strong class="mg-keyword">{escape(keyword_left)}</strong><small class="mg-sub">{escape(subtitle_left)}</small></section><section class="mg-card right">{image}<strong class="mg-keyword">{escape(keyword_right)}</strong><small class="mg-sub">{escape(subtitle_right)}</small></section></div></main>')
 
 
 def editorial_layers(product: str, uri: str, script: VideoScript, beat_index: int) -> str:
     beat = script.beats[beat_index]
     show_full_photo = beat.visual_role in STATIC_PHOTO_ROLES
-    anchor = core = cta = ""
-    if beat.visual_role == "pain_scene":
-        anchor = "真实痛点"
-    elif beat.visual_role == "workflow_demo":
-        anchor = "拍照发群自动建档" if "发群" in beat.dialogue and "自动建档" in beat.dialogue else "实际操作流程"
-    elif beat.visual_role == "result_evidence":
-        anchor = "周末直出空白卷" if "周末" in beat.dialogue and "打印空白" in beat.dialogue else "一眼看懂结果"
-    elif beat.visual_role == "lifestyle_cta":
+    opening = beat.visual_role == "pain_scene" or beat_index == 0 and not beat.visual_role
+    closing = beat.visual_role == "lifestyle_cta" or beat_index == len(script.beats) - 1 and not beat.visual_role
+    capsule = beat.value_capsule
+    if not capsule:
+        statement = beat.dialogue.partition("评论区留")[0].split("。", 1)[0]
+        capsule = [statement, f"用{product}，看这一步怎么做"] if opening else [statement]
+    image = f'<img src="{escape(uri)}" alt="">' if uri else f'<div class="paper">{escape(product)}</div>'
+    if len(capsule) == 2:
+        value = f'<span class="editorial-value-main">{escape(capsule[0])}</span><span class="editorial-value-sub">{escape(capsule[1])}</span>'
+    else:
+        value = escape(" · ".join(capsule))
+    layers = f'<div class="editorial-value">{value}</div>' if value else ""
+    if closing:
         comment = re.search(r"评论区留([^，。]+)，(领[^。！？]+)", beat.dialogue)
         if comment:
             cta = f"评论区留【{comment[1]}】{comment[2]}"
-    elif not beat.visual_role:
-        anchor = ("家长真实痛点", "一眼看懂做法", "周末复测省心")[min(beat_index, 2)]
-        core = ("找题", "归档", "复测")[min(beat_index, 2)]
-    image = f'<img src="{escape(uri)}" alt="">' if uri else f'<div class="paper">{escape(product)}</div>'
-    layers = "".join(f'<div class="editorial-{name}">{escape(value)}</div>'
-                     for name, value in (("anchor", anchor), ("core", core)) if value)
-    if cta:
-        layers += f'<div class="editorial-cta"><span>{escape(cta)}</span></div>'
-    evidence_bottom = 440
-    # Two-line subtitles can rise above the nominal 440px bottom inset.
-    evidence_clearance = HEIGHT - SUBTITLE_BASELINE + SUBTITLE_MAX_HEIGHT + 8 - evidence_bottom
-    layout = "editorial editorial-evidence" if show_full_photo else "editorial"
-    safe_top, safe_right, safe_bottom = (235, 32, evidence_bottom) if show_full_photo else (160, 140, 340)
+            layers += f'<div class="editorial-cta"><span>{escape(cta)}</span></div>'
+    # Keep the photo above two-line subtitles, regardless of the capsule height.
+    photo_bottom = HEIGHT - SUBTITLE_BASELINE + SUBTITLE_MAX_HEIGHT + 8
+    layout = "editorial editorial-evidence" if show_full_photo else "editorial editorial-pain" if opening else "editorial"
+    safe_bottom = photo_bottom if show_full_photo or opening else 340
     return _document(f"""
 body{{width:1080px;height:1920px;background:#e7d8bd;overflow:hidden}}
 .editorial{{position:relative;height:100%;padding:{EDITORIAL_TOP}px 140px 340px 115px}}.editorial-media{{position:absolute;inset:0;z-index:0}}
 .editorial-media img,.editorial-media .paper{{width:100%;height:100%;object-fit:cover;filter:saturate(.88) brightness(.82)}}
-.editorial-anchor{{position:relative;z-index:2;text-align:center;color:#fff;font-size:31px;text-shadow:0 2px 8px #000;margin:0 auto}}
-.editorial-core{{position:absolute;z-index:2;left:74px;top:520px;writing-mode:vertical-rl;color:#f3efe5aa;text-shadow:0 2px 8px #000;font:900 112px/1 {SERIF};letter-spacing:10px}}
+.editorial-value{{position:relative;z-index:2;width:fit-content;max-width:100%;
+margin-inline:auto;padding:8px 22px;background:rgba(18,22,30,.86);border-radius:999px;text-align:center;color:#fff;
+font-size:36px;font-weight:750;line-height:1.18;overflow-wrap:anywhere;text-wrap:balance}}
+.editorial-pain .editorial-value{{padding:18px 34px;border-radius:24px}}
+.editorial-value-main{{display:block;color:{WARM_YELLOW};font-size:54px;font-weight:900}}
+.editorial-value-sub{{display:block;color:#fff;font-size:39px;margin-top:6px}}
 .editorial-cta{{position:absolute;z-index:2;bottom:558px;left:55px;width:885px;text-align:center;color:#fff8e7;font-size:42px;font-weight:650}}
 .editorial-cta span{{background:#2b2017ee;border-radius:48px;padding:16px 32px;display:inline-block;max-width:100%}}
-.editorial-evidence{{background:linear-gradient(145deg,#f1e4cf,#c4a17d)}}
-.editorial-evidence .editorial-media{{inset:235px 32px {evidence_bottom}px;padding-bottom:{evidence_clearance}px;display:flex;align-items:center;justify-content:center}}
-.editorial-evidence .editorial-media img{{width:auto;height:auto;max-width:100%;max-height:100%;object-fit:contain;filter:none;box-shadow:0 8px 24px #432c2033}}
-.editorial-evidence .editorial-anchor{{width:fit-content;background:rgba(18,22,30,.68);padding:8px 22px;border-radius:999px}}
-""", f'<main class="{layout}" data-safe-top="{safe_top}" data-safe-bottom="{safe_bottom}" data-safe-right="{safe_right}"><div class="editorial-media">{image}</div>{layers}</main>')
+.editorial-evidence,.editorial-pain{{display:flex;flex-direction:column;padding-bottom:{photo_bottom}px;
+background:linear-gradient(145deg,#f1e4cf,#c4a17d)}}
+.editorial-evidence .editorial-media,.editorial-pain .editorial-media{{position:relative;inset:auto;flex:1;min-height:0;
+display:flex;align-items:center;justify-content:center}}
+.editorial-evidence .editorial-media{{margin:8px -108px 0 -83px}}
+.editorial-pain .editorial-media{{margin-top:30px}}
+.editorial-evidence .editorial-media img,.editorial-pain .editorial-media img{{width:auto;height:auto;max-width:100%;max-height:100%;
+object-fit:contain;filter:none;box-shadow:0 8px 24px #432c2033}}
+""", f'<main class="{layout}" data-safe-top="{EDITORIAL_TOP}" data-safe-bottom="{safe_bottom}" data-safe-right="140">{layers}<div class="editorial-media">{image}</div></main>')
 
 
 @dataclass(frozen=True)
@@ -606,7 +620,9 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
                     stills = []
                     for beat_index, beat in enumerate(script.beats):
                         uri = _photo_for_beat(assets, beat)
-                        cache_key = (uri, beat.visual_role or beat_index, beat.dialogue)
+                        capsules = (tuple(tuple(b.value_capsule) for b in script.beats)
+                                    if beat.visual_role == "comparison_mg" else tuple(beat.value_capsule))
+                        cache_key = (uri, beat.visual_role or beat_index, beat.dialogue, capsules)
                         if cache_key not in still_cache:
                             asset = work / f"still_{len(still_cache)}.png"
                             if beat.visual_role == "comparison_mg":

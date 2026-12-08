@@ -13,6 +13,8 @@ from .models import (
     VideoScript, image_data_uri, json_text, request_json, template_priority,
 )
 
+MISTAKE_BOOK_COMPARISON = ("为什么手抄没用？", "带答案看一眼，根本没重做")
+
 
 @dataclass(frozen=True)
 class Category:
@@ -157,6 +159,8 @@ def opening_matrix(brief: ProductBrief, category: Category, scenes: list[Scene])
 def make_prompt(script: VideoScript, category: Category, brief: ProductBrief) -> ModularVideoPrompt:
     duration = script.duration_seconds
     basic = f"竖屏 9:16，{duration} 秒。原生手机手持 UGC，使用后置主镜头、轻微呼吸式晃动、同期环境声。"
+    if script.uses_direct_timeline:
+        basic += "分秒为画面参考。保留完整口播，按实际配音调整各幕时长。"
     if duration > 15:
         basic += f"可分为 15 秒＋{duration - 15} 秒生成，续接首段尾帧、光线、人物与道具位置。"
     return ModularVideoPrompt(
@@ -183,22 +187,45 @@ def _has_review_loop(brief: ProductBrief) -> bool:
     return all(term in facts for term in ("错题", "群", "建档", "提问话术", "变式题", "打印", "空白", "下周", "复测"))
 
 
+def _workflow_benefits(facts: list[str]) -> tuple[str, str, str] | None:
+    # Preserve complete claims. A short standalone sentence is preferable to clipping a long claim mid-sentence.
+    short = [part.strip() for fact in facts for part in re.split(r"[。！？]", fact)
+             if 0 < len(part.strip()) <= 30]
+    workflow = next((fact for fact in short if re.search(r"拍照|上传|录入|导入|扫描|提交|发群", fact)), "")
+    result = next((fact for fact in short if fact != workflow and
+                   re.search(r"打印|导出|生成|同步|复测|归档|建档", fact)), "")
+    if workflow and result:
+        # Keep conditions attached to the output and use the supplied follow-up task when available.
+        other = next((fact for fact in short if fact not in (workflow, result)), "")
+        if other:
+            return workflow, other, result
+        parts = re.split(r"[，,；;]", workflow, maxsplit=1)
+        if len(parts) == 2 and re.match(r"\s*(?:补齐|核对|确认|整理|检查|分类|填写)", parts[1]):
+            return parts[0].strip(), parts[1].strip(), result
+        return workflow, "照着操作核对输入", result
+    if len(short) >= 3:
+        return short[0], short[1], short[2]
+    return None
+
+
 def _scripts(brief: ProductBrief, category: Category, scenes: list[Scene], buys: list[BuyPoint]) -> list[VideoScript]:
+    capsules_by_duration = {}
     if _has_review_loop(brief):
         short_name = brief.product_name.rsplit("·", 1)[-1].strip().removeprefix("小学 ").strip()
         product = short_name if 0 < len(re.sub(r"[\W_]", "", short_name)) <= 6 else "错题管家"
         grade = re.search(r"[一二三四五六1-6]年级", brief.audience_hint)
         cta = f"评论区留{grade[0] if grade else '年级'}+错题，领思路。"
-        paper = "A4重做卷" if any(re.search(r"A\s*4", point, re.I) for point in brief.selling_points) else "重做卷"
+        has_a4 = any(re.search(r"A\s*4", point, re.I) for point in brief.selling_points)
+        paper = "A4重做卷" if has_a4 else "重做卷"
         workflow = "错题拍照发群，自动建档。卡住先给提问话术，不报答案，再配道同类变式题。"
         result = f"周末手机一点，打印空白{paper}，没过关下周自动复测。"
         drafts = [
-            ("错题抄了，怎么还错？", "痛点型", "放大痛点", 0, 0, [
-                "错题抄了，怎么还错？",
-                f"照着答案抄，合上本子还不会。试试 {product}。",
-                workflow,
-                result,
-                "家长不用手抄排版，晚上能早点歇会儿。" + cta,
+            ("每晚手抄错题，娃怎么还错？", "痛点型", "放大痛点", 0, 0, [
+                "每晚帮娃手抄错题，考试同一道题还是错？这个 AI 错题本，直接帮家长解决三个老大难。",
+                "手抄本真正的坑，是题目和答案写在一起，娃看一眼以为会了，其实根本没独立重做。",
+                "用 AI 错题本，一不用手抄，错题拍进群自动建档；二不用发火，卡住不直接报答案，只给家长提问话术和同类变式题。",
+                f"三不怕考前忘，周末手机一点，打印机直出空白{paper}，做对打勾，没过关自动滚进下周复测。",
+                "AI 错题本不是替娃抄答案，是把家长从手抄排版里，直接解放出来。家有小学娃，评论区留年级+错题，领思路。",
             ]),
             ("错题有答案，孩子怎么重做？", "机制促销型", "直观效果", 1, 2, [
                 "错题有答案，孩子怎么重做？",
@@ -222,6 +249,15 @@ def _scripts(brief: ProductBrief, category: Category, scenes: list[Scene], buys:
             "手机点打印，切到实际出纸和空白答题区，停在重做卷上说清下周复测。",
             "回到同一张书桌，家长收起纸笔，暖色灯光下出现评论口令。",
         )}
+        actions_by_duration[30] = actions_by_duration[24]
+        capsules = (
+            ("别再帮娃手抄错题了", "AI 错题本直接解决 3 个老大难"),
+            MISTAKE_BOOK_COMPARISON,
+            ("① 拍进群自动建档 · ② 不泄答案给话术",),
+            (f"③ 周末直出空白{' A4 ' if has_a4 else ''}卷 · 没过关自动复测",),
+            ("省掉手抄 + 科学复测 = 解放家长",),
+        )
+        capsules_by_duration = {24: capsules, 30: capsules}
     else:
         product = brief.product_name.rsplit("·", 1)[-1].strip()
         if not product or len(product) > 9:
@@ -268,25 +304,38 @@ def _scripts(brief: ProductBrief, category: Category, scenes: list[Scene], buys:
             "回到开场机位，手上动作做完，把物件放回原处，出现评论口令。",
         )
         actions_by_duration = {25: actions}
-        workflow = next((fact for fact in facts if re.search(r"拍照|上传|录入|导入|扫描|提交|发群", fact)
-                         and len(re.sub(r"[\W_]", "", fact)) <= 30), "")
-        result = next((fact for fact in facts if fact != workflow and re.search(r"打印|导出|生成|同步|复测|归档|建档", fact)
-                       and len(re.sub(r"[\W_]", "", fact)) <= 25), "")
-        if workflow and result:
+        benefits = _workflow_benefits(facts)
+        if benefits:
             title, template, hook, scene_index, buy_index, lines = drafts[0]
+            first, second, third = benefits
+            name = brief.product_name.rsplit("·", 1)[-1].strip() or brief.product_name
+            audience = category.primary.name if len(category.primary.name) <= 16 else "经常遇到这事的人"
+            reason = ("旧办法真正的坑，是记录分散，做到一半还得停下来找。" if category.place == SOFTWARE.place
+                      else "旧办法真正的坑，是漏一步就得回头补。")
             drafts[0] = (title, template, hook, scene_index, buy_index, [
-                lines[0], f"卡住这一步？用{product}走一遍。", _sentence(workflow), _sentence(result),
-                "下回照这顺序做。评论区留用法，领演示思路。",
+                f"{lines[0]}用{name}，直接解决{audience}的三个麻烦。",
+                reason,
+                f"一解决怎么开始，{first}；二解决怎么接着做，{second}。",
+                f"三解决怎么收尾，{third}。",
+                f"把{audience}从来回返工里解放出来。评论区留用法，领演示思路。",
             ])
-            actions_by_duration[24] = (*actions[:2], "完整展示简报中的操作界面或输入动作，保留可复核的操作步骤。",
+            actions_by_duration[30] = (*actions[:2], "完整展示简报中的操作界面或输入动作，保留可复核的操作步骤。",
                                        "机位停在实际输出，给口播提到的结果留出复核时间。", actions[-1])
+            capsules_by_duration[30] = (
+                (lines[0], f"{name}直接解决 3 个麻烦"),
+                ("为什么旧办法容易返工？", reason),
+                (f"① {first} · ② {second}",),
+                (f"③ {third}",),
+                (f"省掉来回返工，解放{audience}",),
+            )
 
     scripts = []
     for title, template, hook, scene_index, buy_index, lines in drafts:
-        duration = 24 if len(lines) == 5 else 25
-        beats = [Beat(start, end, line, action, role)
-                 for (start, end), line, action, role in
-                 zip(TIMELINES[duration], lines, actions_by_duration[duration], SCRIPT_ROLES[duration], strict=True)]
+        duration = 30 if len(lines) == 5 and template == "痛点型" else 24 if len(lines) == 5 else 25
+        capsules = capsules_by_duration.get(duration, [()] * len(lines))
+        beats = [Beat(start, end, line, action, role, list(capsule))
+                 for (start, end), line, action, role, capsule in
+                 zip(TIMELINES[duration], lines, actions_by_duration[duration], SCRIPT_ROLES[duration], capsules, strict=True)]
         script = VideoScript(title, template, hook, duration, category.primary.name, scenes[scene_index].name,
                              buys[buy_index].buy_point, True, beats, None)
         script.prompt = make_prompt(script, category, brief)
@@ -354,6 +403,7 @@ def build_strategy(brief: ProductBrief, *, use_llm: bool = False) -> tuple[Strat
     instruction = (
         "根据产品简报完善中文短视频策略。只返回严格 JSON 对象，字段、层级、类型、标签、矩阵键和分秒"
         "与样本一致。恰好输出样本中三条脚本，保留对应母版、分段时长和 visual_role。"
+        "保留 30 秒痛点型的逐幕 dialogue 和 value_capsule，口播按一、二、三报出解决的问题。"
         "口播依次呈现痛点、原因和产品、实际操作、结果与评论口令。有 workflow_demo 时独立演示操作，"
         "result_evidence 专注于实际结果。保留原始卖点逐条翻译顺序。"
         "所有事实只来自简报，价格缺失时讲使用机制。不开任何效果、优惠、产地、认证或数量承诺。"
@@ -380,6 +430,11 @@ def build_strategy(brief: ProductBrief, *, use_llm: bool = False) -> tuple[Strat
                 [(s.template, s.duration_seconds, [b.visual_role for b in s.beats]) for s in local.scripts] or
                 [point.sell_point for point in enriched.sell_to_buy] != safe.selling_points):
             raise ValueError("LLM 改变脚本规格或原始卖点")
+        if local_for_llm.scripts[0].uses_direct_timeline and (
+                not enriched.scripts[0].uses_direct_timeline or
+                [(beat.dialogue, beat.value_capsule) for beat in enriched.scripts[0].beats] !=
+                [(beat.dialogue, beat.value_capsule) for beat in local_for_llm.scripts[0].beats]):
+            raise ValueError("LLM 改变痛点型的直白口播或标牌")
     except (RuntimeError, ValueError, TypeError, KeyError, IndexError):
         return local, "local_rules", [*warnings, "LLM 请求失败或 JSON 未通过结构校验，已使用本地规则。"]
     enriched.audience.mismatch_warnings = list(dict.fromkeys(

@@ -19,10 +19,11 @@ TIMELINES = {
     15: ((0, 3), (3, 8), (8, 15)),
     24: ((0, 3), (3, 7), (7, 13), (13, 18), (18, 24)),
     25: ((0, 3), (3, 8), (8, 18), (18, 25)),
-    30: ((0, 3), (3, 8), (8, 15), (15, 22), (22, 30)),
+    30: ((0, 4), (4, 9), (9, 17), (17, 23), (23, 30)),
 }
+LEGACY_30_TIMELINE = ((0, 3), (3, 8), (8, 15), (15, 22), (22, 30))
 VISUAL_ROLES = ("pain_scene", "comparison_mg", "workflow_demo", "result_evidence", "lifestyle_cta")
-SCRIPT_ROLES = {24: VISUAL_ROLES, 25: VISUAL_ROLES[:2] + VISUAL_ROLES[3:]}
+SCRIPT_ROLES = {24: VISUAL_ROLES, 25: VISUAL_ROLES[:2] + VISUAL_ROLES[3:], 30: VISUAL_ROLES}
 PROMPT_LABELS = (
     ("basic_attributes", "基础属性"),
     ("shooting_relation", "拍摄关系"),
@@ -198,6 +199,7 @@ class Beat(JsonModel):
     dialogue: str
     visual_action: str
     visual_role: str = ""
+    value_capsule: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         if self.visual_role and self.visual_role not in VISUAL_ROLES:
@@ -236,6 +238,14 @@ class VideoScript(JsonModel):
     beats: list[Beat]
     prompt: ModularVideoPrompt
 
+    @property
+    def timeline(self) -> tuple[tuple[int, int], ...]:
+        return tuple((beat.start, beat.end) for beat in self.beats)
+
+    @property
+    def uses_direct_timeline(self) -> bool:
+        return self.duration_seconds == 30 and self.timeline == TIMELINES[30]
+
 
 @dataclass
 class StrategyReport(JsonModel):
@@ -266,8 +276,11 @@ class StrategyReport(JsonModel):
         if not self.scenes or not self.sell_to_buy or len(self.scripts) < 3:
             raise ValueError("策略须包含场景、买点翻译和至少三套脚本")
         for script in self.scripts:
+            allowed = (TIMELINES.get(script.duration_seconds),)
+            if script.duration_seconds == 30:
+                allowed += (LEGACY_30_TIMELINE,)
             if (script.template not in TEMPLATES or script.hook not in HOOKS or
-                    tuple((beat.start, beat.end) for beat in script.beats) != TIMELINES.get(script.duration_seconds)):
+                    script.timeline not in allowed):
                 raise ValueError("脚本母版、开头技巧或时间轴不符合约定")
 
 

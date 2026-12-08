@@ -17,10 +17,12 @@ HOOKS = ("猎奇揭秘", "放大痛点", "情感共鸣", "直观效果", "人群
          "场景激发", "剧情引入", "促销优惠", "国货情怀")
 TIMELINES = {
     15: ((0, 3), (3, 8), (8, 15)),
+    24: ((0, 3), (3, 7), (7, 13), (13, 18), (18, 24)),
     25: ((0, 3), (3, 8), (8, 18), (18, 25)),
     30: ((0, 3), (3, 8), (8, 15), (15, 22), (22, 30)),
 }
-VISUAL_ROLES = ("pain_scene", "comparison_mg", "result_evidence", "lifestyle_cta")
+VISUAL_ROLES = ("pain_scene", "comparison_mg", "workflow_demo", "result_evidence", "lifestyle_cta")
+SCRIPT_ROLES = {24: VISUAL_ROLES, 25: VISUAL_ROLES[:2] + VISUAL_ROLES[3:]}
 PROMPT_LABELS = (
     ("basic_attributes", "基础属性"),
     ("shooting_relation", "拍摄关系"),

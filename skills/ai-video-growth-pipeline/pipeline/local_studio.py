@@ -39,6 +39,7 @@ TTS_KEYS = {"VOLC_SPEECH_API_KEY", "VOLC_SPEECH_HOST", "VOLC_SPEECH_SPEAKER_ID"}
 FONT = '"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif'
 SERIF = '"Songti SC","Noto Serif CJK SC",serif'
 WARM_YELLOW = "#F6D27A"
+STATIC_PHOTO_ROLES = {"workflow_demo", "result_evidence"}
 
 
 def normalize_fullwidth_punctuation(text: str) -> str:
@@ -71,12 +72,14 @@ body{{width:1080px;height:1920px;background:#050505;color:#fff;overflow:hidden}}
 
 def editorial_layers(product: str, uri: str, script: VideoScript, beat_index: int) -> str:
     beat = script.beats[beat_index]
-    is_evidence = beat.visual_role == "result_evidence"
+    show_full_photo = beat.visual_role in STATIC_PHOTO_ROLES
     anchor = core = cta = ""
     if beat.visual_role == "pain_scene":
         anchor = "真实痛点"
-    elif is_evidence:
-        anchor = "一眼看懂结果"
+    elif beat.visual_role == "workflow_demo":
+        anchor = "拍照发群自动建档" if "发群" in beat.dialogue and "自动建档" in beat.dialogue else "实际操作流程"
+    elif beat.visual_role == "result_evidence":
+        anchor = "周末直出空白卷" if "周末" in beat.dialogue and "打印空白" in beat.dialogue else "一眼看懂结果"
     elif beat.visual_role == "lifestyle_cta":
         comment = re.search(r"评论区留([^，。]+)，(领[^。！？]+)", beat.dialogue)
         if comment:
@@ -92,8 +95,8 @@ def editorial_layers(product: str, uri: str, script: VideoScript, beat_index: in
     evidence_bottom = 440
     # Two-line subtitles can rise above the nominal 440px bottom inset.
     evidence_clearance = HEIGHT - SUBTITLE_BASELINE + SUBTITLE_MAX_HEIGHT + 8 - evidence_bottom
-    layout = "editorial editorial-evidence" if is_evidence else "editorial"
-    safe_top, safe_right, safe_bottom = (235, 32, evidence_bottom) if is_evidence else (160, 140, 340)
+    layout = "editorial editorial-evidence" if show_full_photo else "editorial"
+    safe_top, safe_right, safe_bottom = (235, 32, evidence_bottom) if show_full_photo else (160, 140, 340)
     return _document(f"""
 body{{width:1080px;height:1920px;background:#e7d8bd;overflow:hidden}}
 .editorial{{position:relative;height:100%;padding:{EDITORIAL_TOP}px 140px 340px 115px}}.editorial-media{{position:absolute;inset:0;z-index:0}}
@@ -104,7 +107,7 @@ body{{width:1080px;height:1920px;background:#e7d8bd;overflow:hidden}}
 .editorial-cta span{{background:#2b2017ee;border-radius:48px;padding:16px 32px;display:inline-block;max-width:100%}}
 .editorial-evidence{{background:linear-gradient(145deg,#f1e4cf,#c4a17d)}}
 .editorial-evidence .editorial-media{{inset:235px 32px {evidence_bottom}px;padding-bottom:{evidence_clearance}px;display:flex;align-items:center;justify-content:center}}
-.editorial-evidence .editorial-media img{{width:auto;height:auto;max-width:100%;max-height:100%;object-fit:contain;filter:none;border-radius:12px;box-shadow:0 8px 24px #432c2033}}
+.editorial-evidence .editorial-media img{{width:auto;height:auto;max-width:100%;max-height:100%;object-fit:contain;filter:none;box-shadow:0 8px 24px #432c2033}}
 .editorial-evidence .editorial-anchor{{width:fit-content;background:rgba(18,22,30,.68);padding:8px 22px;border-radius:999px}}
 """, f'<main class="{layout}" data-safe-top="{safe_top}" data-safe-bottom="{safe_bottom}" data-safe-right="{safe_right}"><div class="editorial-media">{image}</div>{layers}</main>')
 
@@ -338,10 +341,16 @@ def _photo_assets(brief: ProductBrief) -> list[tuple[str, str]]:
 
 
 def _photo_for_beat(assets: list[tuple[str, str]], beat: Beat) -> str:
-    positions = {"pain_scene": 0, "comparison_mg": 1, "result_evidence": 1, "lifestyle_cta": 2}
     if beat.visual_role:
-        position = positions[beat.visual_role]
-        return assets[position][1] if position < len(assets) else ""
+        role = "result_evidence" if beat.visual_role == "comparison_mg" else beat.visual_role
+        pattern, position = {
+            "pain_scene": (r"^01_", 0),
+            "workflow_demo": (r"phone|group|chat|workflow", 1 if len(assets) >= 4 else len(assets)),
+            "result_evidence": (r"print|a4|result", 2 if len(assets) >= 4 else 1),
+            "lifestyle_cta": (r"relax|evening|cta", len(assets) - 1),
+        }[role]
+        fallback = assets[position][1] if 0 <= position < len(assets) else ""
+        return next((uri for name, uri in assets if uri and re.search(pattern, name, re.I)), fallback)
     if re.search(r"打印|出纸", beat.visual_action):
         for name, uri in assets:
             if uri and re.search(r"print|打印|出纸", name, re.I):
@@ -461,7 +470,7 @@ def _encode(script: VideoScript, stills: list[Path], subtitles: list[tuple[Subti
     for index, (beat, shot, still) in enumerate(zip(script.beats, timeline.shots, stills, strict=True)):
         offset = round(shot.start * FPS) - (fade_frames if index else 0)
         frames = round(shot.end * FPS) - offset
-        if beat.visual_role == "result_evidence":
+        if beat.visual_role in STATIC_PHOTO_ROLES:
             inputs.extend(["-framerate", str(FPS), "-i", still])
             filters.append(f"[{index}:v]setsar=1,loop=loop={frames - 1}:size=1:start=0,format=yuv420p[v{index}]")
         else:
@@ -559,8 +568,8 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
     cover_photo = next((uri for _, uri in assets if uri), "")
     if not cover_photo:
         warnings.append("缺少可读取的产品图，成片仅作带字幕的排版预览。")
-    elif len(assets) < 3 or any(not uri for _, uri in assets[:3]):
-        warnings.append("前三个素材位有缺图，相应镜头使用预览底板。")
+    elif any(not _photo_for_beat(assets, beat) for script in report.scripts for beat in script.beats):
+        warnings.append("有分镜缺少可读取的参考图，相应镜头使用预览底板。")
     files = []
     records = []
     out_dir.mkdir(parents=True, exist_ok=True)

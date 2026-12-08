@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 
-from .models import VISUAL_ROLES, JsonModel, ProductBrief, StrategyReport, json_text
+from .models import SCRIPT_ROLES, JsonModel, ProductBrief, StrategyReport, json_text
 from .strategy_engine import local_strategy, storyboard_text
 
 
@@ -191,9 +191,11 @@ def assess(brief: ProductBrief, report: StrategyReport) -> Assessment:
              "脚本未对准主攻人群、报告场景或可追溯买点"),
             (not any(theme in script.to_json() for theme in themes), "脚本使用了已拦截题材"),
         ], issues, label)
-        if len(script.beats) == len(VISUAL_ROLES):
+        expected_roles = SCRIPT_ROLES.get(script.duration_seconds)
+        if expected_roles:
+            roles = tuple(beat.visual_role for beat in script.beats)
             record(MATCH, [
-                (tuple(beat.visual_role for beat in script.beats) == VISUAL_ROLES, "四幕缺少对应的声画角色"),
+                (roles == expected_roles or (script.duration_seconds == 25 and not any(roles)), "分镜缺少对应的声画角色"),
                 (bool(re.search(r"评论区留[^，。]+，领[^。！？]+", script.beats[-1].dialogue)), "末幕缺少可执行的评论口令"),
             ], issues, label)
         record(REALISM, _realism_checks(script), issues, label)

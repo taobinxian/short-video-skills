@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .models import (
-    HOOKS, SCRIPT_ROLES, TEMPLATES, TIMELINES, Audience, Beat, BuyPoint, MatrixCombination,
+    HOOKS, SCRIPT_ROLES, STORY_IMAGE_FIELDS, STORY_ROLES, TEMPLATES, TIMELINES, Audience, Beat, BuyPoint, MatrixCombination,
     ModularVideoPrompt, Persona, ProductBrief, Scene, SellingPoints5D, StrategyReport,
     VideoScript, image_data_uri, json_text, request_json, template_priority,
 )
@@ -161,11 +161,16 @@ def make_prompt(script: VideoScript, category: Category, brief: ProductBrief) ->
     basic = f"竖屏 9:16，{duration} 秒。原生手机手持 UGC，使用后置主镜头、轻微呼吸式晃动、同期环境声。"
     if script.uses_direct_timeline:
         basic += "分秒为画面参考。保留完整口播，按实际配音调整各幕时长。"
-    if duration > 15:
+    if script.uses_story_contrast_timeline:
+        basic += "实证与聊天镜头在后期叠入脱敏原图。每段按不超过 15 秒生成，接续人物与光线。"
+    elif duration > 15:
         basic += f"可分为 15 秒＋{duration - 15} 秒生成，续接首段尾帧、光线、人物与道具位置。"
+    shooting = ("使用后置手机主镜头，按时间线从人物中近景切至纸面俯拍或固定屏幕机位。每镜仅 1 名可见人物。"
+                if script.uses_story_contrast_timeline else
+                "后置手机主镜头约 35mm 等效，桌边 45° 俯拍开场，转肩侧半身中近景。仅允许 1 名可见人物，反光与背景也不得出现他人。")
     return ModularVideoPrompt(
         basic,
-        "后置手机主镜头约 35mm 等效，桌边 45° 俯拍开场，转肩侧半身中近景。仅允许 1 名可见人物，反光与背景也不得出现他人。",
+        shooting,
         f"{script.scene}，窗边自然光与室内实用灯过渡，保留{category.props}。色温与阴影保持连续。",
         "出镜为成年使用者。面颊保留自然纹理，发缝可见碎发，耳侧几根发丝翘起。淡妆、自然眉形。"
         "穿燕麦色棉质上衣，袖口保留褶皱。人物半身中近景，手部特写保留原有衣袖。"
@@ -206,6 +211,79 @@ def _workflow_benefits(facts: list[str]) -> tuple[str, str, str] | None:
     if len(short) >= 3:
         return short[0], short[1], short[2]
     return None
+
+
+def _story_script(brief: ProductBrief, category: Category, scene: Scene, buy: BuyPoint) -> VideoScript:
+    if _has_review_loop(brief):
+        title = "错题抄了两厚本，怎么还丢分？"
+        speed = "一秒识别题干，" if any(re.search(r"(?:1\s*|一)秒识别题干", point)
+                                           for point in brief.selling_points) else "识别题干后，"
+        paper = "空白A4重做卷" if any(re.search(r"A\s*4", point, re.I) for point in brief.selling_points) else "空白重做卷"
+        lines = (
+            "错题抄了两厚本，月考怎么还丢分？周四晚上九点半，娃妈坐在台灯下，抄一会儿就揉揉脖子。同类型的题，孩子还是做错了。",
+            "把练习册翻开，你先看这一页。算式看着都对，家长扫一眼就翻篇。再看算式中间这一步，少写的过程没补上，放到考卷上，这里真会扣分。",
+            "回想那阵子，有三个坑。每晚都得手抄，抄完一抬头又晚了。肉眼批改，忙起来容易漏细节。孩子带着答案扫一眼，其实压根没重做。",
+            "周四夜里十一点十分，我打开电脑，给家里搭了个AI错题本。",
+            f"这是家里的群记录。写完作业，拍下错题发群里。{speed}按类自动建档。上面是家长发的题图，下面是归档回执，中间不用手抄一个字。",
+            "再点开AI的错因诊断，看浮卡里的扣分点。它先提示漏了哪一步，不直接把答案递过来。家长照着话术问，再换一道同类变式题。",
+            f"上面是涂改过的铅笔原卷。周末手机一点，下面打印出{paper}，笔迹都去掉了。没过关的题，自动滚到下周复测。",
+            "昨晚八点半，妈妈省了抄题，窝在沙发刷剧。评论区留年级+错题，领整理思路。",
+        )
+        cards = (("抄了两厚本，月考还丢分",), ("算式看起来都对", "漏写的步骤照样扣分"),
+                 ("每晚手抄费时间", "肉眼批改漏细节", "对着答案没重做"), ("给家里搭个 AI 错题本",),
+                 ("家长发题 → 自动建档",), ("圈出隐形扣分点", "给家长问法和同类变式题"),
+                 ("涂改过的原卷", paper), ("评论区留年级+错题，领思路", "省下抄题时间，妈妈安心刷剧"))
+    else:
+        title = "这一步卡住了，换个做法试试"
+        split_at = r"[,，。；;、：:]"
+        facts = [part.strip() for point in brief.selling_points for part in re.split(r"[。！？!?]", point)
+                 if part.strip()]
+        fact = next((part for part in facts if len(part) <= 26 and
+                     all(len(clause) <= 14 for clause in re.split(split_at, part))), "先把手边这一步做完")
+        fact = re.sub(split_at, "，", fact).strip("，")
+        lines = (
+            f"{category.opener}那天正要收工，手上的动作又停了。东西还摊在桌上，我只好回头检查，看看是从哪一步开始卡的。",
+            "先看镜头里的这处细节。离远点看，东西都摆得好好的。镜头往前挪一点，你就能看见手停在哪，也能看清返工从哪儿开始。",
+            "回头看，旧办法有三个坑。开始前忘了备东西，做到一半才发现，补完还得再核一遍。越赶越容易乱，收尾时也不知道漏没漏。",
+            "收工前，我把东西重新摆齐，换个做法试试。",
+            f"这回按手上的顺序来。先把要用的东西放好，{fact}。中间每一步都留个记录，回头还能看见刚才做到了哪儿。",
+            "你盯住手上这个动作。先确认触发条件，再看做完留下的结果。如果对不上，就回到卡住的那一步。记住这个细节，下回可以自己核对。",
+            "上面是旧做法，停在卡住的地方。下面是换了做法之后，用同一个角度看结果。对着这两张图，下次就知道该从哪儿下手。",
+            "这一步做完，手边的东西也收好了。下回遇到同样的情况，评论区留用法，领演示思路。",
+        )
+        cards = (("做到一半，回头返工",), ("看手停在哪儿", "找返工的起点"),
+                 ("忘了准备", "做到一半再补", "收尾再核一遍"), ("把做法重新走一遍",),
+                 ("按顺序操作，保留记录",), ("核对触发条件", "再检查手上的结果"),
+                 ("旧做法", "换个做法以后"), ("评论区留用法，领演示思路", "日常省心，轻松收尾"))
+    actions = (
+        "开场人物在实用灯下停住手上的动作，产品使用物件居中，叠时间戳慢推。",
+        "用脱敏原物件或原始记录俯拍，有实测坐标时用红框标注口播提到的细节，停留给观众核对。",
+        "回到使用者身旁，保留一次犹豫和翻找动作，依次叠出三条痛点。",
+        "亮屏或重新摆好道具，用纪实时间戳承接换做法的节点。",
+        "用脱敏的真实群聊或操作记录，先给操作输入，再滚动到回执。",
+        "界面固定，磨砂遮住背景杂字，把口播的细节与操作提示放到放大浮卡。",
+        "上方原始物件或记录，下方同机位成果，居中箭头贯穿操作前后。",
+        "用暖光和舒缓动作回应开场，保留时间戳与评论口令。",
+    )
+    beats = [Beat(start, end, line, action, role, list(card))
+             for (start, end), line, action, role, card in zip(TIMELINES[80], lines, actions, STORY_ROLES, cards, strict=True)]
+    script = VideoScript(title, "痛点型", "剧情引入", 80, category.primary.name, scene.name, buy.buy_point, True, beats, None)
+    return replace(script, prompt=make_prompt(script, category, brief))
+
+
+def _story_quick_test(brief: ProductBrief, category: Category, script: VideoScript) -> VideoScript:
+    if _has_review_loop(brief):
+        transition = ("拍错题发群就建档。卡住先给问法，再换类似题。" if script.template == "机制促销型" else
+                      "平时错题拍进群。周末打开手机，按记录挑题。")
+        close = "手机打印空白卷，没过关下周再练。评论区留年级+错题，领思路。"
+    else:
+        transition = "看同一个操作。先找卡住的地方，再按顺序做。"
+        close = "停在做完的地方，看清手上的结果。评论区留用法，领演示思路。"
+    beats = [replace(script.beats[0], end=3),
+             replace(script.beats[1], start=3, end=8, dialogue=transition, value_capsule=[]),
+             replace(script.beats[-2], start=8, end=15, dialogue=close, value_capsule=[])]
+    quick = replace(script, beats=beats, duration_seconds=15)
+    return replace(quick, prompt=make_prompt(quick, category, brief))
 
 
 def _scripts(brief: ProductBrief, category: Category, scenes: list[Scene], buys: list[BuyPoint]) -> list[VideoScript]:
@@ -340,6 +418,9 @@ def _scripts(brief: ProductBrief, category: Category, scenes: list[Scene], buys:
                              buys[buy_index].buy_point, True, beats, None)
         script.prompt = make_prompt(script, category, brief)
         scripts.append(script)
+    if brief.video_mode == "story_contrast":
+        return [_story_script(brief, category, scenes[0], buys[0]),
+                *(_story_quick_test(brief, category, script) for script in scripts[1:])]
     return scripts
 
 
@@ -399,11 +480,12 @@ def build_strategy(brief: ProductBrief, *, use_llm: bool = False) -> tuple[Strat
     safe = public_brief(brief, keep_references=True)
     local_for_llm = local if safe == brief else local_strategy(safe)
     visible_brief = {key: value for key, value in safe.to_dict().items()
-                     if key not in {"reference_character_image", "product_images"}}
+                     if key not in {"reference_character_image", "product_images", *STORY_IMAGE_FIELDS}}
     instruction = (
         "根据产品简报完善中文短视频策略。只返回严格 JSON 对象，字段、层级、类型、标签、矩阵键和分秒"
         "与样本一致。恰好输出样本中三条脚本，保留对应母版、分段时长和 visual_role。"
         "保留 30 秒痛点型的逐幕 dialogue 和 value_capsule，口播按一、二、三报出解决的问题。"
+        "保留 80 秒故事主推稿的逐幕 dialogue、visual_action 和 value_capsule。"
         "口播依次呈现痛点、原因和产品、实际操作、结果与评论口令。有 workflow_demo 时独立演示操作，"
         "result_evidence 专注于实际结果。保留原始卖点逐条翻译顺序。"
         "所有事实只来自简报，价格缺失时讲使用机制。不开任何效果、优惠、产地、认证或数量承诺。"
@@ -435,6 +517,8 @@ def build_strategy(brief: ProductBrief, *, use_llm: bool = False) -> tuple[Strat
                 [(beat.dialogue, beat.value_capsule) for beat in enriched.scripts[0].beats] !=
                 [(beat.dialogue, beat.value_capsule) for beat in local_for_llm.scripts[0].beats]):
             raise ValueError("LLM 改变痛点型的直白口播或标牌")
+        if local_for_llm.scripts[0].uses_story_contrast_timeline and enriched.scripts[0].beats != local_for_llm.scripts[0].beats:
+            raise ValueError("LLM 改变故事实拍分镜")
     except (RuntimeError, ValueError, TypeError, KeyError, IndexError):
         return local, "local_rules", [*warnings, "LLM 请求失败或 JSON 未通过结构校验，已使用本地规则。"]
     enriched.audience.mismatch_warnings = list(dict.fromkeys(

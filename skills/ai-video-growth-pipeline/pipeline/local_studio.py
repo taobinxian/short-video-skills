@@ -13,13 +13,13 @@ import sys
 import uuid
 import wave
 from array import array
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from html import escape
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
-from .models import Beat, ProductBrief, StrategyReport, VideoScript, image_data_uri, json_text, write_json
+from .models import STORY_ROLES, Beat, ProductBrief, StrategyReport, VideoScript, image_data_uri, json_text, write_json
 from .strategy_engine import MISTAKE_BOOK_COMPARISON
 from .video_backends import BackendResult, SLUGS
 
@@ -29,6 +29,12 @@ WIDTH, HEIGHT = 1080, 1920
 EDITORIAL_TOP = 168
 SUBTITLE_BASELINE = 1560
 SUBTITLE_MAX_HEIGHT = 161
+STORY_SUBTITLE_BASELINE = HEIGHT - 356
+STORY_SUBTITLE_HEIGHT = 134
+STORY_SAFE_LEFT, STORY_SAFE_RIGHT = 85, 125
+STORY_SAFE_WIDTH = WIDTH - STORY_SAFE_LEFT - STORY_SAFE_RIGHT
+PHONE_VIEWPORT = (140, 352, 740, 976)
+PHONE_BORDER = 24
 SAMPLE_RATE = 48000
 BREATH_SECONDS = 0.25
 TAIL_SECONDS = 0.35
@@ -41,6 +47,14 @@ FONT = '"PingFang SC","Noto Sans CJK SC","Microsoft YaHei",sans-serif'
 SERIF = '"Songti SC","Noto Serif CJK SC",serif'
 WARM_YELLOW = "#F6D27A"
 STATIC_PHOTO_ROLES = {"workflow_demo", "result_evidence"}
+STORY_PHOTO_ROLES = {
+    "story_hook": ("story_hook_image", "pain_scene"),
+    "story_pain": ("story_pain_image", "pain_scene"),
+    "story_bridge": ("story_build_image", "workflow_demo"),
+    "story_payoff_cta": ("story_payoff_image", "lifestyle_cta"),
+}
+STORY_SCENE_TITLES = dict(zip(STORY_ROLES, ("故事开场", "原图细节", "回到旧做法", "换个做法", "操作记录",
+                                          "关键细节", "前后对比", "日常省心，轻松收尾"), strict=True))
 
 
 def normalize_fullwidth_punctuation(text: str) -> str:
@@ -332,6 +346,10 @@ def _audio_for_script(script: VideoScript, mode: str, config: dict, work: Path) 
                 gap = round((TAIL_SECONDS if index == len(script.beats) else BREATH_SECONDS) * SAMPLE_RATE)
                 max_gap = max(max_gap, last_trailing + previous_gap + leading, interior_gap)
                 last_trailing, previous_gap = trailing, gap
+                if script.uses_story_contrast_timeline:
+                    # Keep room for the evidence after speech while preserving the recorded subtitle timing.
+                    gap = max(gap, (beat.end - beat.start) * SAMPLE_RATE - spoken)
+                    previous_gap = gap
             output.writeframesraw(data)
             output.writeframesraw(bytes(gap * 2))
             shot = Shot(cursor / SAMPLE_RATE, (cursor + spoken - trailing) / SAMPLE_RATE,
@@ -377,6 +395,127 @@ def _document(css: str, body: str) -> str:
 <style>*{{box-sizing:border-box}}body{{margin:0;font-family:{FONT};color:#28221b}}{css}</style>{body}</html>'''
 
 
+def _proof_image(uri: str, box: list[float]) -> str:
+    if not uri:
+        return '<div class="story-placeholder">待补实拍图</div>'
+    layout = "proof-image"
+    highlight = ""
+    onload = ""
+    if len(box) == 4:
+        layout += " proof-calibrated"
+        position = ";".join(f"{name}:{value:g}%" for name, value in zip(("left", "top", "width", "height"), box, strict=True))
+        highlight = f'<span class="proof-highlight" style="{position}"></span>'
+        # Size the wrapper to the complete image so percentages map to the original pixels.
+        onload = ''' onload="this.parentElement.style.setProperty('--proof-aspect', this.naturalWidth / this.naturalHeight)"'''
+    return f'<div class="proof-media"><div class="{layout}"><img src="{escape(uri)}" alt=""{onload}>{highlight}</div></div>'
+
+
+def story_scene_html(brief: ProductBrief, beat: Beat, uri: str = "", secondary: str = "", *,
+                     animate: bool = False, long_chat: bool = False) -> str:
+    role = beat.visual_role
+    life = role in STORY_PHOTO_ROLES
+    title = STORY_SCENE_TITLES[role]
+    cards = beat.value_capsule or [title]
+    label = cards[0] if role in {"story_hook", "story_bridge"} else title
+    if role == "story_payoff_cta" and len(cards) > 1:
+        label = cards[1]
+    chip = ""
+    if life:
+        timestamps = brief.story_timestamps or ["那天", "收工前", "做完以后"]
+        index = {"story_hook": 0, "story_pain": 0, "story_bridge": 1, "story_payoff_cta": 2}[role]
+        chip = f'<span class="ts-chip">{escape(timestamps[index])}</span>'
+    hud = f'<header class="story-hud">{chip}<strong>{escape(label)}</strong></header>'
+    body = ""
+    if life:
+        if not animate:
+            body = (f'<img class="story-photo" src="{escape(uri)}" alt="">' if uri else
+                    '<div class="story-placeholder story-photo">待补生活镜头</div>')
+        if role == "story_pain":
+            body += '<div class="story-pains">' + "".join(f'<div>{escape(card)}</div>' for card in cards) + '</div>'
+        elif role == "story_payoff_cta":
+            body += f'<div class="story-cta">{escape(cards[0])}</div>'
+    elif role in {"real_proof", "real_split_compare"}:
+        split = role == "real_split_compare"
+        photo = _proof_image(uri, brief.real_proof_highlight_box if brief.real_proof_image else [])
+        if split:
+            after = _proof_image(secondary, [])
+            body = (f'<div class="proof-stack"><div class="proof-card"><strong>{escape(cards[0])}</strong>{photo}</div>'
+                    '<div class="compare-arrow" aria-label="前后对比">↓</div>'
+                    f'<div class="proof-card"><strong>{escape(cards[-1])}</strong>{after}</div></div>')
+        else:
+            closeup = _proof_image(secondary, brief.real_proof_closeup_box)
+            tips = "".join(f'<span class="proof-tip">{escape(card)}</span>' for card in cards)
+            detail = f'<div class="proof-card">{closeup}</div>' if secondary else ""
+            body = f'<div class="proof-stack"><div class="proof-card">{photo}</div>{detail}<div class="proof-tips">{tips}</div></div>'
+    else:
+        diagnosis = role == "real_diagnosis"
+        media = (f'<img src="{escape(uri)}" alt="">' if uri else '<div class="story-placeholder">待补操作实拍</div>')
+        sections = "".join(f'<p>{escape(card)}</p>' for card in cards[1:])
+        card = f'<div class="diagnosis-card"><strong>{escape(cards[0])}</strong>{sections}</div>' if diagnosis else ""
+        if long_chat:
+            phone_bg = " phone-static" if not animate else ""
+            layout = "phone-screen diagnosis-screen" if diagnosis else "phone-screen"
+            screen = "" if animate else f'<div class="{layout}">{media}</div>'
+            overlay = f'<div class="diagnosis-fade"></div>{card}' if diagnosis else '<div class="bot-fade"></div>'
+            body = f'<div class="phone-bezel{phone_bg}"></div>{screen}{overlay}'
+        else:
+            layout = "chat-stage chat-stage-diagnosis" if diagnosis else "chat-stage"
+            overlay = f'<div class="chat-stage-fade"></div>{card}' if diagnosis else ""
+            body = f'<div class="{layout}">{media}{overlay}</div>'
+
+    x, y, width, height = PHONE_VIEWPORT
+    bezel_bottom = y + height + PHONE_BORDER
+    story_subtitle_top = STORY_SUBTITLE_BASELINE - STORY_SUBTITLE_HEIGHT
+    phone_attrs = (f' data-bezel-bottom="{bezel_bottom}" data-subtitle-gap="{story_subtitle_top - bezel_bottom}"'
+                   if long_chat else "")
+    base = "transparent" if animate else "#d5b187"
+    stage = "transparent" if animate or life else "linear-gradient(145deg,#f1dfc6,#bc8d64)"
+    return _document(f"""
+body{{width:{WIDTH}px;height:{HEIGHT}px;overflow:hidden;background:{base}}}
+.story-frame{{position:relative;width:100%;height:100%;background:{stage}}}
+.story-photo{{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}}
+.story-hud{{position:absolute;z-index:2;top:162px;left:{STORY_SAFE_LEFT}px;right:{STORY_SAFE_RIGHT}px;min-height:76px;border-radius:24px;
+display:flex;align-items:center;gap:24px;padding:15px 26px;color:white;background:rgba(32,24,19,.72);font-size:38px}}
+.ts-chip{{flex:none;padding:7px 17px;border-radius:999px;background:#ffedd8;color:#512f23;font-size:29px;font-weight:700}}
+.story-pains,.story-cta{{position:absolute;left:{STORY_SAFE_LEFT}px;right:{STORY_SAFE_RIGHT}px;bottom:{HEIGHT - story_subtitle_top + 45}px}}
+.story-pains{{display:grid;gap:14px}}.story-pains div{{padding:18px 28px;border-radius:20px;background:#271b16dd;color:#fff;font-size:37px}}
+.story-cta{{margin:auto;width:max-content;max-width:{STORY_SAFE_WIDTH}px;border-radius:999px;padding:17px 30px;background:#fcad6e;color:#4b2115;font-size:39px;font-weight:750}}
+.proof-stack{{position:absolute;top:268px;bottom:545px;left:{STORY_SAFE_LEFT}px;right:{STORY_SAFE_RIGHT}px;display:flex;flex-direction:column;gap:14px}}
+.proof-card{{flex:1;min-height:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:7px;
+padding:12px 20px;border-radius:24px;background:#fff2df;box-shadow:0 9px 24px #633a2f29;font-size:30px}}
+.proof-media{{flex:1;min-height:0;width:100%;display:grid;grid-template:minmax(0,1fr) / minmax(0,1fr);place-items:center;container-type:size}}
+.proof-image{{position:relative;width:100%;height:100%;overflow:hidden;border-radius:14px}}
+.proof-image img{{width:100%;height:100%;object-fit:cover;object-position:50% 42%;display:block}}
+.proof-calibrated{{width:min(100%,calc(100cqh * var(--proof-aspect, 1)));height:auto;border-radius:0}}
+.proof-calibrated img{{width:100%;height:auto;display:block}}
+.proof-highlight{{position:absolute;box-sizing:border-box;border:5px solid #d12229;border-radius:5px;pointer-events:none}}
+.proof-tips{{display:flex;gap:12px}}.proof-tip{{flex:1;padding:13px;border-radius:18px;background:#663f2f;color:#fff3e1;text-align:center;font-size:29px}}
+.compare-arrow{{align-self:center;border-radius:999px;padding:3px 26px;background:#08796d;color:white;font-size:36px;line-height:1.15}}
+.phone-bezel{{position:absolute;left:{x - PHONE_BORDER}px;top:{y - PHONE_BORDER}px;width:{width + 2 * PHONE_BORDER}px;
+height:{height + 2 * PHONE_BORDER}px;border:{PHONE_BORDER}px solid #28292c;border-radius:37px;box-shadow:0 8px 34px #2a170f4d}}
+.phone-static{{background:#fff}}
+.phone-screen{{position:absolute;left:{x}px;top:{y}px;width:{width}px;height:{height}px;
+display:grid;place-items:center;padding:26px 16px 100px;overflow:hidden}}
+.phone-screen img{{width:100%;height:100%;min-height:0;object-fit:contain}}
+.diagnosis-screen{{height:468px;padding:20px 16px}}
+.bot-fade,.diagnosis-fade{{position:absolute;left:{x}px;width:{width}px;pointer-events:none;background:linear-gradient(180deg,#fff0,#fffe 68%,#fff)}}
+.bot-fade{{top:1236px;height:92px}}
+.diagnosis-fade{{top:820px;height:508px;backdrop-filter:blur(8px);mask-image:linear-gradient(180deg,transparent,#000 64%)}}
+.diagnosis-card{{position:absolute;left:181px;right:241px;top:966px;padding:27px 30px;border:5px solid #b76910;
+border-radius:25px;background:#fff6e6;box-shadow:0 12px 32px #59340936;font-size:36px}}
+.diagnosis-card p{{margin:12px 0 0;font-size:33px}}
+.chat-stage{{position:absolute;left:84px;width:870px;top:272px;height:1070px;overflow:hidden;
+border-radius:28px;background:#eedbc1;box-shadow:0 8px 28px #633a2f29}}
+.chat-stage img{{display:block;width:100%;height:100%;object-fit:cover;object-position:50% 50%}}
+.chat-stage-diagnosis img{{object-position:50% 60%}}
+.chat-stage-fade{{position:absolute;inset:50% 0 0;pointer-events:none;
+background:linear-gradient(180deg,#fff6eb00,#fff6eb66 45%,#fff6ebe8)}}
+.chat-stage .diagnosis-card{{inset:auto 36px 32px;padding:22px 28px}}
+.chat-stage > .story-placeholder{{height:100%}}
+.story-placeholder{{display:grid;place-items:center;color:#684530;background:#eedbc1;font-size:31px;padding:22px}}
+""", f'<main class="story-frame" data-role="{role}" data-safe-right="{STORY_SAFE_RIGHT}"{phone_attrs}>{body}{hud}</main>')
+
+
 def _set_page(page, content):
     page.set_content(content, wait_until="load")
     page.evaluate("document.fonts.ready")
@@ -400,7 +539,7 @@ main strong{font:bold 70px/1.35 "Songti SC","Noto Serif CJK SC",serif;overflow-w
     page.screenshot(path=path, animations="disabled")
 
 
-def _portrait_data(path: str) -> str:
+def _local_image(path: str) -> str:
     if not path:
         return ""
     try:
@@ -432,8 +571,8 @@ def _cover(page, product: str, title: str, image: str, path: Path, height: int, 
     page.set_viewport_size({"width": WIDTH, "height": height})
     title = normalize_fullwidth_punctuation(title)
     if style == "portrait_depth":
-        cutout = _portrait_data(portrait_cutout_image)
-        portrait = _portrait_data(portrait_image)
+        cutout = _local_image(portrait_cutout_image)
+        portrait = _local_image(portrait_image)
         if portrait_image and not cutout:
             try:
                 import rembg  # type: ignore  # optional local dependency
@@ -462,29 +601,120 @@ h1{font:900 clamp(61px,8.4vw,90px)/1.13 "Songti SC","Noto Serif CJK SC",serif;ma
     page.screenshot(path=path, animations="disabled")
 
 
-def _subtitle(page, lines: tuple[str, ...], path: Path):
+def _subtitle(page, lines: tuple[str, ...], path: Path, *, story: bool = False):
     page.set_viewport_size({"width": WIDTH, "height": 300})
     body = '<div id="sub">' + "<br>".join(escape(line) for line in lines) + "</div>"
-    _set_page(page, _document("""
-#sub{display:inline-block;color:#fff8e7;background:rgba(33,22,15,.92);padding:13px 24px;border-radius:18px;
-font-size:53px;font-weight:750;line-height:1.25;text-align:center;white-space:nowrap}
+    font_size, vertical_padding = (40, 17) if story else (53, 13)
+    _set_page(page, _document(f"""
+#sub{{display:inline-block;color:#fff8e7;background:rgba(33,22,15,.92);padding:{vertical_padding}px 24px;border-radius:18px;
+font-size:{font_size}px;font-weight:750;line-height:1.25;text-align:center;white-space:nowrap}}
 """, body))
     subtitle = page.locator("#sub")
     box = subtitle.bounding_box()
-    if not box or box["width"] > 885.0 or box["height"] > SUBTITLE_MAX_HEIGHT:
+    max_height = STORY_SUBTITLE_HEIGHT if story else SUBTITLE_MAX_HEIGHT
+    max_width = STORY_SAFE_WIDTH if story else 885
+    if not box or box["width"] > max_width or box["height"] > max_height:
         raise RuntimeError("字幕超出本地视频安全区。")
     subtitle.screenshot(path=path, omit_background=True)
 
 
+@dataclass(frozen=True)
+class StoryMotion:
+    source: Path
+    chat_size: tuple[int, int] | None = None
+
+
+def _is_long_chat(image_width: int, image_height: int) -> bool:
+    return image_width > 0 and image_height * 5 > image_width * 9
+
+
+def chat_scroll_filter(image_width: int, image_height: int, frames: int) -> str | None:
+    if not _is_long_chat(image_width, image_height):
+        return None
+    x, y, width, height = PHONE_VIEWPORT
+    # Hold the opening message, ease to the middle, then ease into the archive receipt.
+    progress = f"n/{max(1, frames - 1)}"
+    first = f"(1-cos(PI*clip(({progress}-0.18)/0.30,0,1)))"
+    second = f"(1-cos(PI*clip(({progress}-0.53)/0.27,0,1)))"
+    return (f"scale={width}:-2,loop=loop={frames - 1}:size=1:start=0,"
+            f"crop={width}:{height}:0:'(ih-oh)*({first}+{second})/4':exact=1,"
+            f"pad={WIDTH}:{HEIGHT}:{x}:{y}:color=0xd5b187")
+
+
+def _story_still(page, brief: ProductBrief, beat: Beat, assets: list[tuple[str, str]], target: Path) -> StoryMotion | None:
+    role = beat.visual_role
+    secondary = ""
+    motion = None
+    long_chat = False
+
+    def fallback(slot):
+        return _photo_for_beat(assets, replace(beat, visual_role=slot)) or next((uri for _, uri in assets if uri), "")
+
+    def product_path(uri):
+        return next((path for path, (_, image) in zip(brief.product_images, assets, strict=True) if uri and image == uri), "")
+
+    if role in STORY_PHOTO_ROLES:
+        field, slot = STORY_PHOTO_ROLES[role]
+        source = getattr(brief, field)
+        uri = _local_image(source)
+        if not uri:
+            uri = fallback(slot)
+            source = product_path(uri)
+        if source:
+            motion = StoryMotion(Path(source))
+    elif role in {"real_proof", "real_split_compare"}:
+        uri = _local_image(brief.real_proof_image)
+        if not uri:
+            brief = replace(brief, real_proof_highlight_box=[])
+            uri = fallback("pain_scene")
+        secondary = (_photo_for_beat(assets, replace(beat, visual_role="result_evidence")) if role == "real_split_compare"
+                     else _local_image(brief.real_proof_closeup_image))
+    else:
+        source = brief.real_chat_image
+        uri = _local_image(source)
+        if not uri:
+            uri = fallback("workflow_demo")
+            source = product_path(uri)
+        if source:
+            info = json.loads(_media("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                                     "stream=width,height", "-of", "json", Path(source)))
+            stream = info["streams"][0]
+            size = stream["width"], stream["height"]
+            long_chat = _is_long_chat(*size)
+            if long_chat and role == "real_chat_scroll":
+                motion = StoryMotion(Path(source), size)
+
+    page.set_viewport_size({"width": WIDTH, "height": HEIGHT})
+    _set_page(page, story_scene_html(brief, beat, uri, secondary, animate=motion is not None, long_chat=long_chat))
+    page.screenshot(path=target, animations="disabled", omit_background=motion is not None)
+    return motion
+
+
 def _encode(script: VideoScript, stills: list[Path], subtitles: list[tuple[Subtitle, Path]],
-            timeline: AudioTimeline, mode: str, bgm: Path | None, path: Path):
+            timeline: AudioTimeline, mode: str, bgm: Path | None, path: Path, *,
+            story: bool = False, motions: dict[int, StoryMotion] | None = None):
     inputs = []
     filters = []
+    motions = motions or {}
+    motion_indexes = {beat_index: len(stills) + slot for slot, beat_index in enumerate(motions)}
+    story = story or script.uses_story_contrast_timeline
     fade_frames = round(FADE_SECONDS * FPS)
     for index, (beat, shot, still) in enumerate(zip(script.beats, timeline.shots, stills, strict=True)):
         offset = round(shot.start * FPS) - (fade_frames if index else 0)
         frames = round(shot.end * FPS) - offset
-        if beat.visual_role in STATIC_PHOTO_ROLES:
+        if index in motions:
+            motion = motions[index]
+            inputs.extend(["-i", still])
+            if motion.chat_size:
+                movement = chat_scroll_filter(*motion.chat_size, frames)
+            else:
+                zoom = f"1+0.06*on/{max(1, frames - 1)}"
+                movement = ("scale=2160:3840:force_original_aspect_ratio=increase,crop=2160:3840,setsar=1,"
+                            f"zoompan=z='{zoom}':x='iw/2-iw/zoom/2':y='ih/2-ih/zoom/2':"
+                            f"d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS}")
+            filters.extend([f"[{motion_indexes[index]}:v]{movement},setsar=1[bg{index}]",
+                            f"[bg{index}][{index}:v]overlay=0:0,format=yuv420p[v{index}]"])
+        elif beat.visual_role in STATIC_PHOTO_ROLES or beat.visual_role in STORY_ROLES:
             inputs.extend(["-framerate", str(FPS), "-i", still])
             filters.append(f"[{index}:v]setsar=1,loop=loop={frames - 1}:size=1:start=0,format=yuv420p[v{index}]")
         else:
@@ -492,6 +722,8 @@ def _encode(script: VideoScript, stills: list[Path], subtitles: list[tuple[Subti
             zoom = "1" if beat.visual_role == "comparison_mg" else f"1+min(on,{frames - 1})*0.00045"
             filters.append(f"[{index}:v]scale=2160:3840,setsar=1,zoompan=z='{zoom}':x='iw/2-iw/zoom/2':"
                            f"y='(ih-ih/zoom)*{EDITORIAL_TOP}/{HEIGHT}':d={frames}:s={WIDTH}x{HEIGHT}:fps={FPS},format=yuv420p[v{index}]")
+    for motion in motions.values():
+        inputs.extend(["-framerate", str(FPS), "-i", motion.source])
     previous = "v0"
     for index, shot in enumerate(timeline.shots[1:], 1):
         # Add pre-roll to the incoming still so each fade overlaps the outgoing pause.
@@ -499,14 +731,16 @@ def _encode(script: VideoScript, stills: list[Path], subtitles: list[tuple[Subti
         label = f"cut{index}"
         filters.append(f"[{previous}][v{index}]xfade=transition=fade:duration={FADE_SECONDS}:offset={offset:.9f}[{label}]")
         previous = label
+    baseline = STORY_SUBTITLE_BASELINE if story else SUBTITLE_BASELINE
+    subtitle_left, subtitle_width = (STORY_SAFE_LEFT, STORY_SAFE_WIDTH) if story else (55, 885)
     for index, (event, image) in enumerate(subtitles):
         inputs.extend(["-i", image])
         label = f"s{index}"
-        filters.append(f"[{previous}][{len(stills) + index}:v]overlay=x='55+(885-overlay_w)/2':"
-                       f"y='{SUBTITLE_BASELINE}-overlay_h':enable='{event.enable}'[{label}]")
+        filters.append(f"[{previous}][{len(stills) + len(motions) + index}:v]overlay=x='{subtitle_left}+({subtitle_width}-overlay_w)/2':"
+                       f"y='{baseline}-overlay_h':enable='{event.enable}'[{label}]")
         previous = label
     duration = timeline.duration_seconds
-    audio_index = len(stills) + len(subtitles)
+    audio_index = len(stills) + len(motions) + len(subtitles)
     inputs.extend(["-i", timeline.track])
     audio = f"{audio_index}:a:0"
     if mode != "silent" or bgm:
@@ -524,10 +758,12 @@ def _encode(script: VideoScript, stills: list[Path], subtitles: list[tuple[Subti
             "[voice][bed]amix=inputs=2:duration=first:normalize=0[mix]",
         ])
         audio = "[mix]"
+    # Leave headroom for AAC, the mux container and the rate-control buffer on the longer cut.
+    video_rate = min(1550, int(112_000 / duration) - 96) if story else 1550
     _media("ffmpeg", "-v", "error", "-y", "-filter_complex_threads", "1", *inputs,
            "-filter_complex", ";".join(filters), "-map", f"[{previous}]", "-map", audio,
-           "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-crf", "23", "-maxrate", "1550k",
-           "-bufsize", "3100k", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
+           "-c:v", "libx264", "-preset", "veryfast", "-threads", "4", "-crf", "23", "-maxrate", f"{video_rate}k",
+           "-bufsize", f"{video_rate * 2}k", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart",
            "-t", f"{duration:.9f}", path)
 
 
@@ -582,7 +818,8 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
     cover_photo = next((uri for _, uri in assets if uri), "")
     if not cover_photo:
         warnings.append("缺少可读取的产品图，成片仅作带字幕的排版预览。")
-    elif any(not _photo_for_beat(assets, beat) for script in report.scripts for beat in script.beats):
+    elif any(not _photo_for_beat(assets, beat) for script in report.scripts for beat in script.beats
+             if beat.visual_role not in STORY_ROLES):
         warnings.append("有分镜缺少可读取的参考图，相应镜头使用预览底板。")
     files = []
     records = []
@@ -617,8 +854,17 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
                 still_cache = {}
                 subtitle_cache = {}
                 for index, (script, timeline) in enumerate(zip(report.scripts, locked, strict=True), 1):
+                    story = brief.video_mode == "story_contrast" or script.uses_story_contrast_timeline
                     stills = []
+                    motions = {}
                     for beat_index, beat in enumerate(script.beats):
+                        if beat.visual_role in STORY_ROLES:
+                            asset = work / f"story_{index}_{beat_index}.png"
+                            motion = _story_still(page, brief, beat, assets, asset)
+                            if motion:
+                                motions[beat_index] = motion
+                            stills.append(asset)
+                            continue
                         uri = _photo_for_beat(assets, beat)
                         capsules = (tuple(tuple(b.value_capsule) for b in script.beats)
                                     if beat.visual_role == "comparison_mg" else tuple(beat.value_capsule))
@@ -634,15 +880,17 @@ def render_videos(brief: ProductBrief, report: StrategyReport, out_dir: Path, *,
                             still_cache[cache_key] = asset
                         stills.append(still_cache[cache_key])
                     for event in timeline.subtitles:
-                        if event.lines not in subtitle_cache:
+                        key = (story, event.lines)
+                        if key not in subtitle_cache:
                             target = work / f"subtitle_{len(subtitle_cache)}.png"
-                            _subtitle(page, event.lines, target)
-                            subtitle_cache[event.lines] = target
+                            _subtitle(page, event.lines, target, story=story)
+                            subtitle_cache[key] = target
                     stem = f"video_{index:02d}_{SLUGS[script.template]}"
                     target = video_dir / f"{stem}.mp4"
                     temporary = work / f"{stem}.mp4"
-                    _encode(script, stills, [(event, subtitle_cache[event.lines]) for event in timeline.subtitles],
-                            timeline, mode, bgm, temporary)
+                    encode_options = {"story": story, "motions": motions} if story else {}
+                    _encode(script, stills, [(event, subtitle_cache[story, event.lines]) for event in timeline.subtitles],
+                            timeline, mode, bgm, temporary, **encode_options)
                     size, actual_duration = _verify_video(temporary, timeline.duration_seconds)
                     temporary.replace(target)
                     files.append(target)

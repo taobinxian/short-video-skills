@@ -7,9 +7,10 @@ import json
 import os
 import re
 import sys
+from dataclasses import replace
 from pathlib import Path
 
-from .models import ProductBrief, json_text, write_json
+from .models import VIDEO_MODES, ProductBrief, json_text, write_json
 from .publish_pack import write_publish_meta
 from .report_renderer import export_report, render_report
 from .rubric_gate import evaluate, public_brief
@@ -20,14 +21,16 @@ from .video_backends import BACKENDS, run_backend
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="AI 高转化短视频自动化生产流水线")
     run = parser.add_subparsers(dest="command", required=True).add_parser("run", help="从简报生成策略和视频交付物")
-    source = run.add_mutually_exclusive_group(required=True)
+    source = run.add_mutually_exclusive_group()
     source.add_argument("--brief", type=Path, help="JSON 产品简报")
     source.add_argument("--product-name", help="用命令行提供产品名")
     run.add_argument("--selling-points", nargs="+", action="extend", help="空格分隔多条，或用中文分号分隔")
     run.add_argument("--category", default="通用消费", help="用命令行补充产品类目")
     run.add_argument("--audience-hint", default="", help="用命令行补充目标人群")
     run.add_argument("--price-mechanism", default="", help="用命令行补充已确认的价格或机制")
-    run.add_argument("--out-dir", required=True, type=Path, help="交付物目录")
+    run.add_argument("--out-dir", type=Path, help="交付物目录，确认模式时可省略")
+    run.add_argument("--video-mode", choices=(*VIDEO_MODES, "ask"),
+                     help="覆盖简报模式，ask 只返回待确认选项")
     run.add_argument("--backend", choices=BACKENDS, default=BACKENDS[0])
     run.add_argument("--tts", choices=("auto", "edge", "silent"), default="auto", help="本地成片配音方式")
     run.add_argument("--bgm", type=Path, help="本地成片使用的已授权配乐")
@@ -90,6 +93,7 @@ def _run(args, brief: ProductBrief, directory: Path) -> int:
     status = "partial" if errors or backend_status == "needs_configuration" else "ok"
     summary = directory / "run_summary.json"
     result = {"status": status, "product": safe.product_name, "strategy_source": source, "backend": args.backend,
+              "video_mode": safe.video_mode, "available_video_modes": VIDEO_MODES,
               "backend_status": backend_status, "rubric": score.to_dict(),
               "artifacts": [str(item) for item in [*files, summary]], "warnings": warnings,
               "errors": errors, "next_step": next_step}
@@ -100,9 +104,18 @@ def _run(args, brief: ProductBrief, directory: Path) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.video_mode == "ask":
+        print(json_text({"status": "needs_mode_confirmation", "available_video_modes": VIDEO_MODES,
+                         "next_step": "请确认生产模式，再传入 --video-mode story_contrast 或 --video-mode product_direct。"}))
+        return 0
+    if not (args.brief or args.product_name) or args.out_dir is None:
+        parser.error("运行流水线须提供 --brief 或 --product-name，并指定 --out-dir")
     try:
         brief = _read_brief(args)
+        if args.video_mode is not None:
+            brief = replace(brief, video_mode=args.video_mode)
         directory = args.out_dir.expanduser().resolve()
         if args.dry_run:
             draft, _, _ = build_strategy(brief)
@@ -111,6 +124,7 @@ def main(argv: list[str] | None = None) -> int:
                              "out_dir": str(directory), "backend": args.backend, "tts": args.tts,
                              "export_pdf": args.export_pdf, "request_llm_on_run": args.use_llm,
                              "cover_style": args.cover_style,
+                             "video_mode": brief.video_mode, "available_video_modes": VIDEO_MODES,
                              "rubric_preview": score.to_dict(), "artifacts": [],
                              "next_step": "移除 --dry-run 开始生成。"}))
             return 0

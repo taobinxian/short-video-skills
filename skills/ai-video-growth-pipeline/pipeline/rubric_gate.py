@@ -26,7 +26,7 @@ PRIVACY = re.compile(
     r"|(?:[\u4e00-\u9fff]{2,12}(?:小学|中学|幼儿园)(?=[一二三四五六七八九\d]年级|[一二三四五六七八九\d]班))"
 )
 NUMERIC = re.compile(
-    r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千万]+)\s*(?:[%％]|倍|折|元|块钱|天内|万件|万人|人(?:复购|推荐|购买|好评|验证|试用)|分钟(?:见效|搞定|完成)|秒(?:见效|搞定))"
+    r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千万]+)\s*(?:[%％]|倍|折|元|块钱|天内|万件|万人|人(?:复购|推荐|购买|好评|验证|试用)|分钟(?:见效|搞定|完成)|秒(?:见效|搞定|识别))"
     r"|(?:效率|转化率|销量|通过率|回购率|速度|效果)(?:直接)?(?:翻倍|翻番)"
     r"|(?:提升|提高|节省|减少|降低)[一二两三四五六七八九十]成"
 )
@@ -76,7 +76,7 @@ def _strings(value):
 
 
 def _number_key(value: str) -> str:
-    return re.sub(r"\s+", "", value).replace("％", "%")
+    return re.sub(r"^一(?=秒识别)", "1", re.sub(r"\s+", "", value).replace("％", "%"))
 
 
 def _supported_numbers(brief: ProductBrief) -> set[str]:
@@ -112,13 +112,15 @@ def public_brief(brief: ProductBrief, *, keep_references: bool = False) -> Produ
     return replace(brief, product_name=clean(brief.product_name) or "产品",
                    category=clean(brief.category), audience_hint=clean(brief.audience_hint),
                    price_mechanism="" if ABSOLUTES.search(brief.price_mechanism) or PRIVACY.search(brief.price_mechanism)
-                   else brief.price_mechanism, selling_points=points, competitor_references=references)
+                   else brief.price_mechanism, selling_points=points, competitor_references=references,
+                   story_timestamps=[clean(label) or "时间待核" for label in brief.story_timestamps])
 
 
 def _opening_checks(script) -> list[tuple[bool, str]]:
     opening = script.beats[0]
     first_phrase = re.split(r"[，。？！；,.?!;]", opening.dialogue, maxsplit=1)[0]
-    spoken = re.sub(r"[\W_]", "", first_phrase if script.uses_direct_timeline else opening.dialogue)
+    spoken = re.sub(r"[\W_]", "", first_phrase if script.uses_direct_timeline or script.uses_story_contrast_timeline
+                    else opening.dialogue)
     lengths = [len(re.sub(r"[\W_]", "", beat.dialogue)) for beat in script.beats]
     if script.uses_direct_timeline:
         # The 30-second windows are for picture planning. Voiced shots follow the recorded narration.
@@ -126,7 +128,7 @@ def _opening_checks(script) -> list[tuple[bool, str]]:
     else:
         dialogue_fits = all(length <= (beat.end - beat.start) * 5
                             for beat, length in zip(script.beats, lengths, strict=True))
-    return [
+    checks = [
         (script.product_in_center_0_3s and bool(re.search(r"(?:产品|手机|物件|包装|屏幕).{0,12}(?:居中|正中央|画面中心|中轴|视觉重心)", opening.visual_action))
          and not re.search(r"(?:没有|没|不|未)(?:把|让|放)?(?:产品)?居中", opening.visual_action),
          "0–3s 缺少可核验的产品居中动作"),
@@ -135,6 +137,11 @@ def _opening_checks(script) -> list[tuple[bool, str]]:
         (dialogue_fits and all(lengths) and all(beat.visual_action.strip() for beat in script.beats),
          "分段缺少可执行动作或口播超出对应时长预算"),
     ]
+    if script.uses_story_contrast_timeline:
+        checks.append((all(len(clause) <= 15 for beat in script.beats for clause in
+                           re.findall(r"[^，。？！；、：]+[，。？！；、：]?", re.sub(r"\s+", "", beat.dialogue))),
+                       "故事稿的字幕子句含标点须在 15 字内"))
+    return checks
 
 
 def _realism_checks(script) -> list[tuple[bool, str]]:
@@ -250,7 +257,8 @@ def evaluate(brief: ProductBrief, draft: StrategyReport) -> tuple[StrategyReport
         if script.audience != revised.audience.primary.name or script.scene not in {s.name for s in revised.scenes} or (
                 script.buy_point not in {p.buy_point for p in revised.sell_to_buy}):
             issues = issues | {MATCH}
-        if ({MATCH, COMPLIANCE} & issues or (HOOK in issues and script.uses_direct_timeline) or
+        if ({MATCH, COMPLIANCE} & issues or
+                (HOOK in issues and (script.uses_direct_timeline or script.uses_story_contrast_timeline)) or
                 (issues and script.timeline != backup.timeline)):
             scene = next((s.name for s in revised.scenes if s.name == backup.scene), revised.scenes[0].name)
             buy_point = next((p.buy_point for p in revised.sell_to_buy if p.buy_point == backup.buy_point),

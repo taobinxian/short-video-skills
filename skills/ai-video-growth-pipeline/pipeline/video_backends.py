@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
-from .models import ProductBrief, StrategyReport, VideoScript, image_data_uri, json_text, request_json, strict_json, write_json
+from .models import STORY_IMAGE_FIELDS, ProductBrief, StrategyReport, VideoScript, image_data_uri, json_text, request_json, strict_json, write_json
 from .strategy_engine import storyboard_text
 
 
@@ -54,7 +54,7 @@ def _clip_prompt(script: VideoScript, start: int, end: int, *, keep_dialogue: bo
                      dialogue=_clip_dialogue(beat, start, end) if keep_dialogue else "后期按主脚本配音")
              for beat in script.beats if beat.start < end and beat.end > start]
     duration = render_duration or (end - start)
-    basic = re.sub(r"\d+\s*秒", f"{duration} 秒", script.prompt.basic_attributes.split("可分为")[0], count=1)
+    basic = re.sub(r"\d+\s*秒", f"{duration} 秒", re.split(r"可分为|每段按", script.prompt.basic_attributes)[0], count=1)
     if duration > end - start:
         basic += f" {end - start} 秒后保留尾镜，留作剪辑余量，停止口播。"
     if start:
@@ -68,6 +68,9 @@ def _reference_assets(brief: ProductBrief) -> list[dict]:
     paths = [("产品参考", value) for value in brief.product_images]
     if brief.reference_character_image:
         paths.append(("人物参考", brief.reference_character_image))
+    if brief.video_mode == "story_contrast":
+        roles = ("故事开场", "故事痛点", "故事转折", "故事收尾", "脱敏实证原图", "脱敏实证特写", "脱敏聊天或操作记录")
+        paths.extend((role, value) for role, field in zip(roles, STORY_IMAGE_FIELDS, strict=True) if (value := getattr(brief, field)))
     assets = []
     for role, value in paths:
         path = Path(value)
@@ -105,8 +108,10 @@ def _jimeng(brief: ProductBrief, report: StrategyReport, out_dir: Path) -> Backe
              "- [ ] 对照真实产品外观与首镜构图，确认产品在 0–3 秒视觉居中。",
              "- [ ] 裁掉姓名、校名、真实群聊、联系方式、可定位背景及未经授权的人脸。",
              "- [ ] 同一个人、同一套衣着、同一产品颜色与比例延续到所有片段。",
-             "- [ ] 分两段生成时，沿用首段尾帧作后段起点，保持构图、手势和光向。",
+             "- [ ] 分段生成时，沿用上一段尾帧作下一段起点，保持构图、手势和光向。",
              "", "## 简报素材", ""]
+    if brief.video_mode == "story_contrast":
+        lines[2:2] = ["- [ ] 真实截图和家庭照片先做像素级脱敏，以角色称呼和图标替换真实姓名、头像，再挂载素材。"]
     lines.extend(f"- [ ] {item['role']} · {item['file']} · {item['status']}" for item in assets)
     if not assets:
         lines.append("- [ ] 补充已审查的产品图，选填有授权的人物图。")
@@ -116,7 +121,7 @@ def _jimeng(brief: ProductBrief, report: StrategyReport, out_dir: Path) -> Backe
         "reference_images": assets, "reference_checklist": str(checklist.relative_to(out_dir)),
     })
     warnings = [f"{item['role']}「{item['file']}」待补图或检查格式。" for item in assets if item["status"] != "可读取"]
-    return BackendResult("ready", "在即梦 Seedance 内核对并挂载参考图，再粘贴提示词生成。30 秒稿可按两段接续。",
+    return BackendResult("ready", "在即梦 Seedance 内核对并挂载参考图，再粘贴提示词生成。长稿按清单接续片段。",
                          [manifest, checklist, *files], warnings)
 
 

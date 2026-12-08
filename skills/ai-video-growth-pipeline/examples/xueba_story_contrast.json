@@ -1,0 +1,25 @@
+{
+  "product_name": "学霸奇遇记 · 小学 AI 错题管家",
+  "category": "小学家庭学习工具",
+  "video_mode": "story_contrast",
+  "selling_points": [
+    "家长拍下孩子的错题发到群里，系统一秒识别题干，自动分类建档。",
+    "遇到卡题不直接给答案，提供提问话术与同类变式题。",
+    "周末在手机上点一下，打印机吐出空白 A4 错题重做卷。",
+    "没过关的错题自动滚到下周复测。"
+  ],
+  "audience_hint": "家有小学生、平时负责陪作业和整理错题的家长",
+  "product_images": [
+    "assets/01_mistake_book_real_density.jpg",
+    "assets/02_phone_group_archive.jpg",
+    "assets/02_printer_blank_a4.jpg"
+  ],
+  "story_hook_image": "assets/story_01_mom_copying.jpg",
+  "story_pain_image": "assets/story_02_kid_glancing.jpg",
+  "story_build_image": "assets/story_03_dad_laptop.jpg",
+  "story_payoff_image": "assets/story_04_mom_sofa.jpg",
+  "real_proof_image": "assets/01_mistake_book_real_density.jpg",
+  "real_chat_image": "assets/02_phone_group_archive.jpg",
+  "real_proof_highlight_box": [],
+  "story_timestamps": ["周四 21:30", "周四 23:10", "昨晚 20:30"]
+}

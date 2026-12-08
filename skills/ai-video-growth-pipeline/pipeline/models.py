@@ -20,10 +20,21 @@ TIMELINES = {
     24: ((0, 3), (3, 7), (7, 13), (13, 18), (18, 24)),
     25: ((0, 3), (3, 8), (8, 18), (18, 25)),
     30: ((0, 4), (4, 9), (9, 17), (17, 23), (23, 30)),
+    80: ((0, 10), (10, 22), (22, 33), (33, 38), (38, 50), (50, 62), (62, 72), (72, 80)),
 }
 LEGACY_30_TIMELINE = ((0, 3), (3, 8), (8, 15), (15, 22), (22, 30))
-VISUAL_ROLES = ("pain_scene", "comparison_mg", "workflow_demo", "result_evidence", "lifestyle_cta")
-SCRIPT_ROLES = {24: VISUAL_ROLES, 25: VISUAL_ROLES[:2] + VISUAL_ROLES[3:], 30: VISUAL_ROLES}
+DIRECT_ROLES = ("pain_scene", "comparison_mg", "workflow_demo", "result_evidence", "lifestyle_cta")
+STORY_ROLES = ("story_hook", "real_proof", "story_pain", "story_bridge", "real_chat_scroll", "real_diagnosis",
+               "real_split_compare", "story_payoff_cta")
+VISUAL_ROLES = DIRECT_ROLES + STORY_ROLES
+SCRIPT_ROLES = {24: DIRECT_ROLES, 25: DIRECT_ROLES[:2] + DIRECT_ROLES[3:], 30: DIRECT_ROLES, 80: STORY_ROLES}
+VIDEO_MODES = {
+    "product_direct": {"title": "直白功能拆解模式", "duration": "45 秒", "use_case": "批量快测、投流与新卖点验证"},
+    "story_contrast": {"title": "故事 + 实拍对比模式", "duration": "75–100 秒（主推稿 80 秒）",
+                       "use_case": "个人 IP 主力推荐，适用于视频号、小红书和抖音起号与主推片"},
+}
+STORY_IMAGE_FIELDS = ("story_hook_image", "story_pain_image", "story_build_image", "story_payoff_image",
+                      "real_proof_image", "real_proof_closeup_image", "real_chat_image")
 PROMPT_LABELS = (
     ("basic_attributes", "基础属性"),
     ("shooting_relation", "拍摄关系"),
@@ -71,6 +82,8 @@ def _decode(value, expected, path):
                 continue
     elif isinstance(expected, type) and issubclass(expected, JsonModel):
         return expected.from_dict(value)
+    elif expected is float and type(value) in (int, float):
+        return float(value)
     elif not origin and type(value) is expected:
         return value
     raise ValueError(f"{path} 字段类型不符合约定")
@@ -115,6 +128,17 @@ class ProductBrief(JsonModel):
     portrait_image: str = ""
     portrait_cutout_image: str = ""
     competitor_references: list[str] = field(default_factory=list)
+    video_mode: str = "product_direct"
+    story_hook_image: str = ""
+    story_pain_image: str = ""
+    story_build_image: str = ""
+    story_payoff_image: str = ""
+    real_proof_image: str = ""
+    real_proof_closeup_image: str = ""
+    real_chat_image: str = ""
+    real_proof_highlight_box: list[float] = field(default_factory=list)
+    real_proof_closeup_box: list[float] = field(default_factory=list)
+    story_timestamps: list[str] = field(default_factory=list)
 
     def __post_init__(self):
         self.product_name = self.product_name.strip()
@@ -126,8 +150,18 @@ class ProductBrief(JsonModel):
             setattr(self, name, [value.strip() for value in values if value.strip()])
         if self.reference_character_image is not None:
             self.reference_character_image = self.reference_character_image.strip() or None
-        self.portrait_image = self.portrait_image.strip()
-        self.portrait_cutout_image = self.portrait_cutout_image.strip()
+        for name in ("portrait_image", "portrait_cutout_image", *STORY_IMAGE_FIELDS):
+            setattr(self, name, getattr(self, name).strip())
+        if not isinstance(self.video_mode, str) or self.video_mode not in VIDEO_MODES:
+            raise ValueError("video_mode 须为 product_direct 或 story_contrast")
+        for name in ("real_proof_highlight_box", "real_proof_closeup_box"):
+            box = getattr(self, name)
+            if box and (len(box) != 4 or not all(type(value) in (int, float) and 0 <= value <= 100 for value in box)
+                        or box[2] <= 0 or box[3] <= 0 or box[0] + box[2] > 100 or box[1] + box[3] > 100):
+                raise ValueError(f"{name} 须为图内的四个百分比坐标，宽高须大于零")
+        self.story_timestamps = [label.strip() for label in self.story_timestamps]
+        if self.story_timestamps and (len(self.story_timestamps) != 3 or not all(self.story_timestamps)):
+            raise ValueError("story_timestamps 须为开场、搭工具、收尾的三条时间标签")
         if not self.product_name or not self.selling_points:
             raise ValueError("请提供产品名和至少一条原始卖点")
 
@@ -136,10 +170,10 @@ class ProductBrief(JsonModel):
             return str((base / Path(value).expanduser()).resolve())
 
         reference = self.reference_character_image
+        optional = ("portrait_image", "portrait_cutout_image", *STORY_IMAGE_FIELDS)
         return replace(self, product_images=[absolute(p) for p in self.product_images],
                        reference_character_image=absolute(reference) if reference else None,
-                       portrait_image=absolute(self.portrait_image) if self.portrait_image else "",
-                       portrait_cutout_image=absolute(self.portrait_cutout_image) if self.portrait_cutout_image else "")
+                       **{name: absolute(value) for name in optional if (value := getattr(self, name))})
 
 
 @dataclass
@@ -245,6 +279,10 @@ class VideoScript(JsonModel):
     @property
     def uses_direct_timeline(self) -> bool:
         return self.duration_seconds == 30 and self.timeline == TIMELINES[30]
+
+    @property
+    def uses_story_contrast_timeline(self) -> bool:
+        return self.duration_seconds == 80 and self.timeline == TIMELINES[80]
 
 
 @dataclass

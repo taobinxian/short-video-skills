@@ -2,6 +2,8 @@ import contextlib
 import io
 import json
 import re
+import shutil
+import subprocess
 import tempfile
 import unittest
 import wave
@@ -10,12 +12,13 @@ from pathlib import Path
 from unittest.mock import MagicMock, Mock, patch
 
 from pipeline import cli, local_studio, report_renderer, strategy_engine, video_backends
-from pipeline.models import HOOKS, TEMPLATES, Beat, ModularVideoPrompt, ProductBrief, StrategyReport
+from pipeline.models import HOOKS, TEMPLATES, TIMELINES, VISUAL_ROLES, Beat, ModularVideoPrompt, ProductBrief, StrategyReport
 from pipeline.rubric_gate import evaluate
 from pipeline.publish_pack import build_publish_meta, validate_publish_meta
 
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = ROOT / "examples/xueba_mistake_book.json"
+STORY_EXAMPLE = ROOT / "examples/xueba_story_contrast.json"
 
 
 def test_brief():
@@ -23,6 +26,217 @@ def test_brief():
 
 
 class PipelineTest(unittest.TestCase):
+    def test_video_mode_ask_stops_before_reading_input_or_writing_output(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()) as stdout, \
+             patch.object(cli, "build_strategy") as strategy, patch.object(cli, "run_backend") as backend:
+            out = Path(directory) / "unwritten"
+            status = cli.main(["run", "--brief", str(out / "missing.json"), "--out-dir", str(out),
+                               "--video-mode", "ask", "--backend", "local_jc_studio", "--export-pdf"])
+            self.assertEqual(status, 0)
+            payload = json.loads(stdout.getvalue())
+            self.assertEqual(payload["status"], "needs_mode_confirmation")
+            self.assertEqual(set(payload["available_video_modes"]), {"story_contrast", "product_direct"})
+            self.assertIn("--video-mode story_contrast", payload["next_step"])
+            self.assertFalse(out.exists())
+            strategy.assert_not_called()
+            backend.assert_not_called()
+
+    def test_story_cli_resolves_mode_and_delivers_the_offline_artifacts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "story"
+            args = ["run", "--brief", str(STORY_EXAMPLE), "--out-dir", str(out)]
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(cli.main([*args, "--dry-run"]), 0)
+            preview = json.loads(stdout.getvalue())
+            self.assertEqual(preview["video_mode"], "story_contrast")
+            self.assertFalse(out.exists())
+            with contextlib.redirect_stdout(io.StringIO()) as stdout:
+                self.assertEqual(cli.main([*args, "--dry-run", "--video-mode", "product_direct"]), 0)
+            self.assertEqual(json.loads(stdout.getvalue())["video_mode"], "product_direct")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(cli.main(args), 0)
+            summary = json.loads((out / "run_summary.json").read_text())
+            self.assertEqual(summary["video_mode"], "story_contrast")
+            self.assertEqual(summary["available_video_modes"], preview["available_video_modes"])
+            self.assertEqual(len(json.loads((out / "strategy_report.json").read_text())), 6)
+            manifest = json.loads((out / "prompts/manifest.json").read_text())
+            self.assertEqual([(clip["start"], clip["end"]) for clip in manifest["scripts"][0]["clips"]],
+                             [(0, 15), (15, 30), (30, 45), (45, 60), (60, 75), (75, 80)])
+            self.assertIn("脱敏聊天或操作记录", {asset["role"] for asset in manifest["reference_images"]})
+            publish = (out / "publish_meta.md").read_text()
+            for platform in ("小红书", "视频号", "抖音"):
+                self.assertIn(f"## {platform}", publish)
+
+    def test_story_example_and_generic_brief_pass_the_eight_beat_gate(self):
+        story = ProductBrief.from_json(STORY_EXAMPLE.read_text()).resolve_images(STORY_EXAMPLE.parent)
+        generic = replace(test_brief(), video_mode="story_contrast")
+        for brief in (story, generic):
+            with self.subTest(product=brief.product_name):
+                draft, _, _ = strategy_engine.build_strategy(brief)
+                report, score = evaluate(brief, draft)
+                self.assertTrue(score.passed, score.to_dict())
+                self.assertEqual((score.round1_score, score.round2_score), (100, 100))
+                self.assertEqual([script.duration_seconds for script in report.scripts], [80, 15, 15])
+                script = report.scripts[0]
+                self.assertTrue(script.uses_story_contrast_timeline)
+                self.assertEqual(script.timeline, TIMELINES[80])
+                self.assertEqual(tuple(beat.visual_role for beat in script.beats), VISUAL_ROLES[5:])
+                self.assertNotRegex(script.to_json(), r"最|第一|彻底|100\s*[%％]")
+                for beat in script.beats:
+                    text = re.sub(r"\s+", "", beat.dialogue)
+                    clauses = re.findall(r"[^，。？！；、：]+[，。？！；、：]?", text)
+                    self.assertTrue(all(len(clause) <= 15 for clause in clauses), clauses)
+                    lines = [line for event in local_studio.subtitle_events(beat.dialogue, beat.start, beat.end)
+                             for line in event.lines]
+                    self.assertEqual("".join(lines), text)
+                    self.assertTrue(set(lines) <= {"".join(clauses[i:j]) for i in range(len(clauses))
+                                                   for j in range(i + 1, len(clauses) + 1)})
+        self.assertTrue(Path(story.story_hook_image).is_file())
+        self.assertTrue(Path(story.real_chat_image).is_file())
+        self.assertEqual(ProductBrief.from_dict({**story.to_dict(), "real_proof_highlight_box": [10, 15, 35, 20]})
+                         .real_proof_highlight_box, [10.0, 15.0, 35.0, 20.0])
+        with self.assertRaises(ValueError):
+            replace(story, video_mode="ask")
+
+    def test_story_rubric_repairs_a_long_inner_subtitle_clause_and_unsourced_speed(self):
+        brief = replace(ProductBrief.from_json(EXAMPLE.read_text()), video_mode="story_contrast")
+        report = strategy_engine.local_strategy(brief)
+        script = report.scripts[0]
+        for index, dialogue in ((1, "这一段是为了验证一整句台词过长会让字幕拆开。"),
+                                (4, "一秒识别题干，系统自动建档。")):
+            with self.subTest(index=index):
+                beats = list(script.beats)
+                beats[index] = replace(beats[index], dialogue=dialogue)
+                prompt = replace(script.prompt, storyboard_and_dialogue=strategy_engine.storyboard_text(beats))
+                bad = replace(script, beats=beats, prompt=prompt)
+                fixed, score = evaluate(brief, replace(report, scripts=[bad, *report.scripts[1:]]))
+                self.assertLess(score.round1_score, 100)
+                self.assertEqual(score.round2_score, 100)
+                self.assertEqual(fixed.scripts[0], script)
+
+    def test_story_templates_keep_proof_cta_and_phone_inside_safe_areas(self):
+        brief = replace(ProductBrief.from_json(STORY_EXAMPLE.read_text()), real_proof_highlight_box=[10, 20, 45, 24],
+                        real_proof_closeup_box=[15, 12, 20, 30])
+        script = strategy_engine.local_strategy(brief).scripts[0]
+        proof = local_studio.story_scene_html(brief, script.beats[1], "proof.jpg", "detail.jpg")
+        self.assertIn('src="proof.jpg"', proof)
+        self.assertIn('src="detail.jpg"', proof)
+        self.assertEqual(proof.count('class="proof-highlight"'), 2)
+        self.assertIn("left:10%;top:20%;width:45%;height:24%", proof)
+        self.assertIn('data-safe-right="125"', proof)
+        self.assertIn('class="proof-image proof-calibrated"', proof)
+        self.assertRegex(proof, r"\.proof-calibrated img\{[^}]*width:100%;height:auto;display:block")
+        self.assertEqual(local_studio.story_scene_html(brief, script.beats[1], "proof.jpg").count('class="proof-image '), 1)
+        chat = local_studio.story_scene_html(brief, script.beats[4], "chat.jpg", long_chat=True, animate=True)
+        self.assertIn('data-bezel-bottom="1352"', chat)
+        self.assertIn('data-subtitle-gap="78"', chat)
+        self.assertIn('class="bot-fade"', chat)
+        self.assertRegex(chat, r"\.bot-fade\{[^}]*top:1236px;[^}]*height:92px")
+        self.assertIn("object-fit:contain", chat)
+        diagnosis = local_studio.story_scene_html(brief, script.beats[5], "chat.jpg", long_chat=True)
+        self.assertRegex(diagnosis, r"\.diagnosis-fade\{[^}]*top:820px;[^}]*height:508px")
+        self.assertIn('class="diagnosis-card"', diagnosis)
+        self.assertIn('class="ts-chip"', local_studio.story_scene_html(brief, script.beats[0], "story.jpg"))
+        self.assertIn('class="story-cta"', local_studio.story_scene_html(brief, script.beats[-1], "story.jpg"))
+        scroll = local_studio.chat_scroll_filter(740, 1481, 360)
+        self.assertIn("crop=740:976:0:", scroll)
+        self.assertGreaterEqual(scroll.count("cos("), 2)
+        self.assertIn("pad=1080:1920:140:352", scroll)
+        self.assertIsNone(local_studio.chat_scroll_filter(740, 1332, 360))
+
+    def test_story_proof_and_comparison_fill_cards_without_uncalibrated_red_boxes(self):
+        brief = ProductBrief.from_json(STORY_EXAMPLE.read_text())
+        script = strategy_engine.local_strategy(brief).scripts[0]
+        self.assertEqual(brief.real_proof_highlight_box, [])
+        for index, after, pictures in ((1, "", 1), (6, "after.jpg", 2)):
+            with self.subTest(index=index):
+                html = local_studio.story_scene_html(brief, script.beats[index], "proof.jpg", after)
+                self.assertEqual(html.count('class="proof-image"'), pictures)
+                self.assertNotIn('class="proof-highlight"', html)
+                self.assertRegex(html, r"\.proof-image img\{[^}]*width:100%;height:100%;object-fit:cover;object-position:50% 42%")
+
+    def test_story_regular_chat_stages_fill_the_card_without_an_extra_phone_frame(self):
+        brief = ProductBrief.from_json(STORY_EXAMPLE.read_text())
+        script = strategy_engine.local_strategy(brief).scripts[0]
+        for index in (4, 5):
+            with self.subTest(index=index):
+                html = local_studio.story_scene_html(brief, script.beats[index], "chat.jpg")
+                self.assertNotRegex(html, r'class="phone-(?:bezel|screen)')
+                self.assertIn('src="chat.jpg"', html)
+                self.assertRegex(html, r"\.chat-stage\{[^}]*left:84px;[^}]*width:870px;[^}]*top:272px;[^}]*height:1070px")
+                self.assertRegex(html, r"\.chat-stage img\{[^}]*object-fit:cover;object-position:50% 50%")
+                if index == 5:
+                    self.assertIn('class="chat-stage-fade"', html)
+                    self.assertIn('class="diagnosis-card"', html)
+                    self.assertRegex(html, r"\.chat-stage-diagnosis img\{[^}]*object-position:50% 60%")
+
+    def test_story_payoff_header_shows_the_viewer_benefit(self):
+        example = ProductBrief.from_json(STORY_EXAMPLE.read_text())
+        generic = replace(test_brief(), video_mode="story_contrast")
+        for brief, title in ((example, "省下抄题时间，妈妈安心刷剧"), (generic, "日常省心，轻松收尾")):
+            with self.subTest(product=brief.product_name):
+                beat = strategy_engine.local_strategy(brief).scripts[0].beats[-1]
+                html = local_studio.story_scene_html(brief, beat, "story.jpg")
+                self.assertIn(f"<strong>{title}</strong></header>", html)
+                self.assertIn('class="story-cta">评论区留', html)
+                self.assertNotIn("故事收尾", html)
+
+    def test_story_stills_and_encoder_route_motion_and_40px_subtitles(self):
+        brief = ProductBrief.from_json(STORY_EXAMPLE.read_text()).resolve_images(STORY_EXAMPLE.parent)
+        script = strategy_engine.local_strategy(brief).scripts[0]
+        assets = local_studio._photo_assets(brief)
+        page = Mock()
+        page.locator.return_value.bounding_box.return_value = {"width": 648, "height": 134}
+        stills = [Path(f"shot_{i}.png") for i in range(8)]
+        with tempfile.TemporaryDirectory() as directory, patch.object(local_studio, "_media") as media:
+            story_motion = local_studio._story_still(page, replace(brief, story_hook_image=""), script.beats[0], assets, stills[0])
+            self.assertEqual(story_motion.source, Path(brief.product_images[0]))
+            self.assertTrue(page.screenshot.call_args.kwargs["omit_background"])
+            media.return_value = '{"streams":[{"width":1080,"height":1440}]}'
+            for index in (4, 5):
+                self.assertIsNone(local_studio._story_still(page, brief, script.beats[index], assets, stills[index]))
+                self.assertFalse(page.screenshot.call_args.kwargs["omit_background"])
+                self.assertNotIn('class="phone-bezel', page.set_content.call_args.args[0])
+            media.return_value = '{"streams":[{"width":1080,"height":2160}]}'
+            chat_motion = local_studio._story_still(page, brief, script.beats[4], assets, stills[4])
+            self.assertEqual(chat_motion.chat_size, (1080, 2160))
+            self.assertTrue(page.screenshot.call_args.kwargs["omit_background"])
+            self.assertIsNone(local_studio._story_still(page, brief, script.beats[5], assets, stills[5]))
+            self.assertIn('class="phone-bezel', page.set_content.call_args.args[0])
+            timeline = local_studio._audio_for_script(script, "silent", {}, Path(directory))
+            subtitle = Path("subtitle.png")
+            local_studio._subtitle(page, ("测试字幕", "第二行"), subtitle, story=True)
+            self.assertIn("font-size:40px", page.set_content.call_args.args[0])
+            local_studio._encode(script, stills, [(timeline.subtitles[0], subtitle)], timeline, "silent", None,
+                                 Path("video.mp4"), story=True, motions={0: story_motion, 4: chat_motion})
+            args = media.call_args.args
+        filters = args[args.index("-filter_complex") + 1]
+        self.assertIn("[8:v]scale=2160:3840", filters)
+        self.assertIn("zoompan=z='1+0.06*on/299'", filters)
+        self.assertIn("[9:v]scale=740:-2,loop=", filters)
+        self.assertIn("[bg4][4:v]overlay=0:0", filters)
+        self.assertIn("[cut7][10:v]overlay=x='85+(870-overlay_w)/2'", filters)
+        self.assertIn("y='1564-overlay_h'", filters)
+        self.assertIn("11:a:0", args)
+        self.assertEqual(args[args.index("-maxrate") + 1], "1304k")
+        self.assertEqual(timeline.duration_seconds, 80)
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "需要 FFmpeg 验证滚屏像素")
+    def test_chat_crop_filter_scrolls_from_top_message_to_bottom_receipt(self):
+        frames = 30
+        scroll = local_studio.chat_scroll_filter(500, 1000, frames)
+        result = subprocess.run([
+            "ffmpeg", "-v", "error", "-filter_threads", "1", "-f", "lavfi", "-i",
+            "color=c=white:size=500x1000:rate=30,drawbox=x=0:y=500:w=500:h=500:color=black:t=fill,trim=end_frame=1",
+            "-vf", f"{scroll},crop=2:2:142:1052,format=gray", "-frames:v", str(frames),
+            "-f", "rawvideo", "pipe:1",
+        ], capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr.decode())
+        pixels = result.stdout[::4]
+        self.assertEqual(len(pixels), frames)
+        self.assertGreater(min(pixels[:5]), 230)
+        self.assertLess(max(pixels[-5:]), 25)
+
     def test_serialization_and_required_structure(self):
         brief = ProductBrief.from_json(EXAMPLE.read_text())
         self.assertEqual(brief, ProductBrief.from_json(brief.to_json()))

@@ -35,13 +35,22 @@ description: 为「JC聊AI」制作或微调 9:16 短视频成片与双尺寸封
 | “minimax” | 设置 “MINIMAX_API_KEY”、 “MINIMAX_GROUP_ID”、 “MINIMAX_VOICE_ID”。默认中国区，国际账户另设 “MINIMAX_REGION=global”。填入已授权的复刻音色 ID。 |
 | “custom_audio” | 每幕填本地 “audioPath”。统一进行保守静音清理、去低频冲击、15 ms 淡入淡出、增益平滑与峰值限幅。对已对口型的素材，检查清理后的旁白和视频是否同步，必要时用 “clipStart” 微调。 |
 
-外部数字人生成由服务方完成后，填 “clipPath” 即可混剪。若 Agent 通过自带连接器生成，使用 “scripts/digital_human_provider.py” 的 “generate_clip(ClipRequest, adapter=…)”。适配器接收本幕时长、可选头像与配音路径、服务凭证，返回已落盘的视频路径。数字人接口负责统一状态、凭证校验和视频探测，云端任务提交与轮询由接入的适配器实现。只有 “clipProvider” 时，构建器会返回缺失变量或需要接入适配器的中文提示。
+已有数字人 MP4 时，填 “clipPath” 即可混剪。其他数字人连接器可调用 “scripts/digital_human_provider.py” 的 “generate_clip(ClipRequest, adapter=…)”，由适配器返回本地 MP4。
 
 | 数字人服务 | 凭证变量 |
 |---|---|
 | 即梦 OmniHuman “omnihuman” | “VOLC_OMNIHUMAN_ACCESS_KEY”、 “VOLC_OMNIHUMAN_SECRET_KEY” |
 | 可灵 “keling” | “KLING_ACCESS_KEY”、 “KLING_SECRET_KEY” |
 | HeyGen “heygen” | “HEYGEN_API_KEY” |
+
+即梦 OmniHuman 1.5 从 “~/.config/jc-video-studio/volc_omnihuman.env” 读取 “KEY=VALUE” 配置，进程环境变量优先。使用公网可读的 HTTPS 图片和音频，或设置 “VOLC_OMNIHUMAN_UPLOAD_CMD”（支持 “{path}”“{filename}”）。上传命令直接执行，把公网 URL 写到标准输出。若命令成功且标准输出为空，可用 “VOLC_OMNIHUMAN_PUBLIC_BASE_URL” 拼接文件名。
+
+~~~sh
+python3 scripts/omnihuman_cli.py --image-url https://media.example.com/avatar.png \
+  --audio-url https://media.example.com/voice.wav --out /tmp/omnihuman.mp4 --dry-run
+~~~
+
+预检会输出脱敏配置和请求体预览。正式生成时移除 “--dry-run”，本地素材可用 “--image”“--audio”。构建分镜可设置 “clipProvider”: “omnihuman” 并选填 “clipImageUrl”“clipAudioUrl”“clipPrompt”。缺少素材 URL 时上传本幕或项目头像以及本幕生成的配音。成片仍使用项目旁白，指定 “clipAudioUrl” 时应与本幕旁白一致。构建器会复用 “work/clips/{scene_id}_omnihuman.mp4”。更新该幕的数字人素材或提示词后，删除对应缓存即可重新生成。
 
 ## 2.5 视听质感、配音与出片硬标准（去 PPT 感 & 去 AI 句尾重读）
 
@@ -81,7 +90,7 @@ description: 为「JC聊AI」制作或微调 9:16 短视频成片与双尺寸封
 
 ## 4. 构建和修改
 
-预检时在下面命令后加 “--dry-run”。它解析项目与路径并输出 JSON 计划，不写文件，也不调用语音或启动浏览器。正式构建会输出每幕配音与时间轴、H.264/AAC +faststart 成片、每幕一张成片抽帧和两张封面。
+预检时在下面命令后加 “--dry-run”。它解析项目与路径，输出含数字人配置状态的 JSON 计划，且不写文件。正式构建会输出每幕配音与时间轴、H.264/AAC +faststart 成片、每幕一张成片抽帧和两张封面。
 
 ~~~sh
 python3 scripts/build_short_video.py \

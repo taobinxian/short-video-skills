@@ -518,7 +518,7 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
-def plan_build(args, project):
+def plan_build(args, project, *, omnihuman_env=None):
     out = args.out_mp4.resolve()
     if out.suffix.lower() != ".mp4":
         raise ValueError("--out-mp4 必须以 .mp4 结尾")
@@ -554,6 +554,25 @@ def plan_build(args, project):
         outputs.add(Path(result["asrQa"]))
     for scene in project["scenes"]:
         outputs.update(work / "audio" / f"{scene['id']}.{ext}" for ext in ("wav", "json"))
+    for scene, planned in zip(project["scenes"], result["scenes"], strict=True):
+        if scene.get("clipPath") or scene.get("clipProvider") != "omnihuman":
+            continue
+        if omnihuman_env is None:
+            omnihuman_env = human.load_omnihuman_env()
+        path = work / "clips" / f"{scene['id']}_omnihuman.mp4"
+        if path.resolve() == out:
+            raise ValueError("--out-mp4 不能覆盖 OmniHuman 分镜缓存")
+        outputs.add(path)
+        missing = [key for key, value in human.omnihuman_credentials(omnihuman_env).items() if not value]
+        if not all(scene.get(field, "").strip() for field in ("clipImageUrl", "clipAudioUrl")):
+            upload_key = "VOLC_OMNIHUMAN_UPLOAD_CMD"
+            if not omnihuman_env.get(upload_key, "").strip():
+                missing.append(upload_key)
+        planned["overlayOnly"] = True
+        planned["clipGeneration"] = {
+            "status": "cached" if path.is_file() else "will_generate",
+            "path": str(path), "configReady": not missing, "missingConfig": missing,
+        }
     if inputs.intersection(path.resolve() for path in outputs):
         raise ValueError("输入素材与输出文件路径重叠，请更换输出目录")
     return result
@@ -565,12 +584,22 @@ def build(args):
     if args.rate is not None and isinstance(config, dict) and isinstance(config.get("tts", {}), dict):
         config["tts"] = {**config.get("tts", {}), "rate": args.rate}
     project = validate_project(config, source.parent)
-    summary = plan_build(args, project)
+    has_omnihuman = any(scene.get("clipProvider") == "omnihuman" and "clipPath" not in scene
+                        for scene in project["scenes"])
+    omnihuman_env = human.load_omnihuman_env() if has_omnihuman else None
+    summary = plan_build(args, project, omnihuman_env=omnihuman_env)
     if args.dry_run:
         return summary
-    for scene in project["scenes"]:
+    for scene, planned in zip(project["scenes"], summary["scenes"], strict=True):
+        generation = planned.get("clipGeneration")
+        if generation and generation["status"] == "cached":
+            scene["clipPath"] = generation["path"]
         if "clipPath" in scene:
             human.probe_clip(Path(scene["clipPath"]), scene["clipStart"])
+        elif generation:
+            if generation["missingConfig"]:
+                missing = ", ".join(generation["missingConfig"])
+                raise ValueError(f"{scene['id']} 的 OmniHuman 配置缺少 {missing}，请配置凭证及素材公网 URL 或上传命令")
         elif "clipProvider" in scene:
             result = human.generate_clip(human.ClipRequest(scene["clipProvider"], scene["id"], 0))
             raise ValueError(result.message)
@@ -580,6 +609,23 @@ def build(args):
     with tempfile.TemporaryDirectory(prefix=".jc-build-", dir=cache.parent) as temp:
         directory = Path(temp)
         narration, timeline, paths, reused = prepare_audio(project, directory, cache, args.reuse_audio_dir, args.fps)
+        for scene, planned, timing, audio in zip(project["scenes"], summary["scenes"], timeline["scenes"],
+                                                paths, strict=True):
+            generation = planned.get("clipGeneration")
+            if generation and "clipPath" not in scene:
+                avatar = scene.get("avatarPath") or project.get("avatarPath")
+                request = human.ClipRequest(
+                    "omnihuman", scene["id"], timing["audioSamples"] / tts.SAMPLE_RATE,
+                    avatar_path=Path(avatar) if avatar else None, audio_path=audio,
+                    image_url=scene.get("clipImageUrl", ""), audio_url=scene.get("clipAudioUrl", ""),
+                    prompt=scene.get("clipPrompt", ""), output_dir=Path(generation["path"]).parent,
+                )
+                path = human.omnihuman_adapter(
+                    request, human.omnihuman_credentials(omnihuman_env), env=omnihuman_env,
+                )
+                human.probe_clip(path, scene["clipStart"])
+                scene["clipPath"] = str(path)
+                generation["status"] = "generated"
         report = asr_qa(project, paths, directory) if args.verify_asr else None
         parts = render_assets(project, timeline, directory, args.fps, args.crf)
         video = directory / "video.mp4"

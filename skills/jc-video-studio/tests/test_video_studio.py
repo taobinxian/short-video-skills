@@ -1,11 +1,14 @@
 import copy
+from datetime import datetime, timezone
+import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import wave
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -165,6 +168,262 @@ class CLITests(unittest.TestCase):
             self.assertEqual(plan["resolution"], [1080, 1920])
             self.assertEqual(len(plan["qaFrames"]), 6)
             self.assertFalse(root.exists())
+
+
+class OmniHumanTests(unittest.TestCase):
+    credentials = dict(zip(human.PROVIDER_KEYS["omnihuman"], ("test-access", "test-secret")))
+    image_url = "https://media.example.com/avatar.png"
+    audio_url = "https://media.example.com/audio.wav"
+    video_url = "https://media.example.com/result.mp4"
+
+    def request(self, **overrides):
+        return human.ClipRequest("omnihuman", "intro", 2.0, **{
+            "image_url": self.image_url, "audio_url": self.audio_url, "prompt": "轻微点头", **overrides,
+        })
+
+    @staticmethod
+    def response(**data):
+        return {"code": 10000, "data": data}
+
+    def test_volc_v4_signs_canonical_query_body_and_headers(self):
+        headers = human.sign_volc_v4(
+            "post", "visual.volcengineapi.com", "/",
+            {"Version": "2022-08-31", "Name": "雪 /", "Action": "CVSubmitTask"},
+            b'{"req_key":"demo"}', "test-access", "test-secret",
+            now=datetime(2026, 12, 8, 1, 2, 3, tzinfo=timezone.utc),
+        )
+        self.assertEqual(headers, {
+            "Host": "visual.volcengineapi.com",
+            "Content-Type": "application/json",
+            "X-Date": "20261208T010203Z",
+            "X-Content-Sha256": "a03a9322d6c9bbb257dff0e2f336b18c64521373b7817cbb502b2816f2e9eca4",
+            "Authorization": "HMAC-SHA256 Credential=test-access/20261208/cn-north-1/cv/request, "
+                             "SignedHeaders=content-type;host;x-content-sha256;x-date, "
+                             "Signature=aebf431c77cb9ddc689912848c70e6f649420011da36abb574ca90ca430073b1",
+        })
+
+    def test_env_file_priority_and_cli_dry_run_redacts_credentials(self):
+        import omnihuman_cli
+
+        access, secret = human.PROVIDER_KEYS["omnihuman"]
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            env_file = home / ".config" / "jc-video-studio" / "volc_omnihuman.env"
+            env_file.parent.mkdir(parents=True)
+            env_file.write_text(f"{access}=file-access\nexport {secret}='file-secret'\n"
+                                "VOLC_OMNIHUMAN_HOST=visual.example.com\n"
+                                "VOLC_OMNIHUMAN_UPLOAD_CMD=must-not-run {path}\n", encoding="utf-8")
+            image = home / "local image.png"
+            image.touch()
+            out = home / "no-output" / "video.mp4"
+            with (patch.dict(os.environ, {"HOME": directory, access: "process-access"}, clear=True),
+                  patch.object(human.subprocess, "run") as upload,
+                  patch.object(human, "urlopen") as http,
+                  patch("sys.stdout", new_callable=io.StringIO) as stdout):
+                config = human.load_omnihuman_env()
+                self.assertEqual(config[access], "process-access")
+                self.assertEqual(config[secret], "file-secret")
+                self.assertNotIn(secret, os.environ)
+                self.assertEqual(omnihuman_cli.main([
+                    "--image", str(image), "--audio-url", self.audio_url + "?token=asset-token",
+                    "--prompt", "试播 file-secret", "--out", str(out), "--dry-run",
+                ]), 0)
+                self.assertFalse(out.parent.exists())
+                upload.assert_not_called()
+                http.assert_not_called()
+                report = stdout.getvalue()
+                for sensitive in ("file-access", "process-access", "file-secret", "asset-token"):
+                    self.assertNotIn(sensitive, report)
+                preview = json.loads(report)
+                self.assertTrue(preview["ready"])
+                self.assertEqual(preview["endpoint"], "https://visual.example.com/?Action=CVSubmitTask&Version=2022-08-31")
+                self.assertEqual(preview["body"]["req_key"], "jimeng_realman_avatar_picture_omni_v15")
+                self.assertEqual(preview["body"]["output_resolution"], 1080)
+                self.assertIn("上传", preview["body"]["image_url"])
+                with patch.dict(os.environ, {secret: ""}):
+                    self.assertEqual(human.load_omnihuman_env()[secret], "")
+
+    def test_adapter_submits_polls_and_downloads_direct_or_nested_result(self):
+        responses = [
+            {"video_url": self.video_url},
+            {"resp_data": json.dumps({"video_url": self.video_url})},
+        ]
+        for response in responses:
+            with self.subTest(response=response), tempfile.TemporaryDirectory() as directory:
+                post = Mock(side_effect=[
+                    self.response(task_id="task-7"), self.response(status="in_queue"),
+                    self.response(status="success", **response),
+                ])
+                sleep = Mock()
+
+                def download(url, path, timeout):
+                    self.assertEqual(url, self.video_url)
+                    self.assertGreater(timeout, 0)
+                    path.write_bytes(b"mock mp4")
+
+                output = human.omnihuman_adapter(
+                    self.request(output_dir=Path(directory)), self.credentials, env={},
+                    http_post=post, http_download=download, sleep_fn=sleep,
+                )
+                self.assertEqual(output, Path(directory) / "intro_omnihuman.mp4")
+                self.assertEqual(output.read_bytes(), b"mock mp4")
+                submit, queued, done = [call.args for call in post.call_args_list]
+                self.assertEqual(submit[0], "https://visual.volcengineapi.com/?Action=CVSubmitTask&Version=2022-08-31")
+                self.assertIn("Credential=test-access/", submit[1]["Authorization"])
+                self.assertEqual(json.loads(submit[2]), {
+                    "req_key": "jimeng_realman_avatar_picture_omni_v15",
+                    "image_url": self.image_url, "audio_url": self.audio_url,
+                    "prompt": "轻微点头", "output_resolution": 1080,
+                })
+                self.assertEqual(queued[0], "https://visual.volcengineapi.com/?Action=CVGetResult&Version=2022-08-31")
+                self.assertEqual(json.loads(queued[2]), {
+                    "req_key": "jimeng_realman_avatar_picture_omni_v15", "task_id": "task-7",
+                })
+                self.assertEqual(queued[2], done[2])
+                sleep.assert_called_once_with(4.0)
+
+    def test_cli_generates_exact_out_path_using_urllib_transport(self):
+        import omnihuman_cli
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output" / "sample.mp4"
+            env = {
+                **self.credentials, "HOME": directory,
+                "VOLC_OMNIHUMAN_HOST": "visual.example.com",
+                "VOLC_OMNIHUMAN_ACTION_SUBMIT": "SubmitOverride",
+                "VOLC_OMNIHUMAN_ACTION_RESULT": "ResultOverride",
+                "VOLC_OMNIHUMAN_REQ_KEY": "test-req-key",
+                "VOLC_OMNIHUMAN_VERSION": "2022-01-01",
+                "VOLC_OMNIHUMAN_REGION": "test-region",
+                "VOLC_OMNIHUMAN_SERVICE": "test-service",
+            }
+            responses = [
+                io.BytesIO(json.dumps(self.response(task_id="task")).encode()),
+                io.BytesIO(json.dumps(self.response(status="done", video_url=self.video_url)).encode()),
+                io.BytesIO(b"mock mp4"),
+            ]
+            with (patch.dict(os.environ, env, clear=True),
+                  patch.object(human, "urlopen", side_effect=responses) as http,
+                  patch("sys.stdout", new_callable=io.StringIO) as stdout):
+                code = omnihuman_cli.main(["--image-url", self.image_url, "--audio-url", self.audio_url,
+                                          "--resolution", "720", "--out", str(output)])
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(stdout.getvalue())["path"], str(output))
+            self.assertEqual(output.read_bytes(), b"mock mp4")
+            self.assertEqual(list(output.parent.iterdir()), [output])
+            submit, result, download = [call.args[0] for call in http.call_args_list]
+            self.assertEqual(submit.full_url, "https://visual.example.com/?Action=SubmitOverride&Version=2022-01-01")
+            self.assertEqual(result.full_url, "https://visual.example.com/?Action=ResultOverride&Version=2022-01-01")
+            self.assertEqual(submit.method, "POST")
+            self.assertIn("/test-region/test-service/request", submit.get_header("Authorization"))
+            self.assertEqual(json.loads(submit.data)["output_resolution"], 720)
+            self.assertEqual(json.loads(result.data)["req_key"], "test-req-key")
+            self.assertEqual(download, self.video_url)
+
+    def test_adapter_reports_failures_rejected_submit_and_poll_timeout(self):
+        for responses, message in [
+            ([self.response(task_id="task-7"), self.response(status="failed")], "失败"),
+            ([{"code": 123}], "提交.*123"),
+            ([self.response(task_id="task-7"), self.response(status="done", resp_data="bad")], "resp_data"),
+        ]:
+            with self.subTest(message=message), self.assertRaisesRegex(RuntimeError, message):
+                human.omnihuman_adapter(self.request(), self.credentials, env={}, http_post=Mock(side_effect=responses),
+                                       http_download=Mock(side_effect=AssertionError("应在下载前失败")), sleep_fn=Mock())
+        clock = 0.0
+
+        def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+
+        download = Mock()
+        with (patch.object(human.time, "monotonic", side_effect=lambda: clock),
+              self.assertRaisesRegex(RuntimeError, "超时")):
+            human.omnihuman_adapter(self.request(), self.credentials, env={},
+                                   http_post=Mock(side_effect=[self.response(task_id="task-7"),
+                                                               self.response(status="in_queue")]),
+                                   http_download=download, sleep_fn=sleep, timeout_sec=1)
+        self.assertEqual(clock, 1.0)
+        download.assert_not_called()
+
+    def test_local_media_requires_uploader_and_passes_path_as_single_argument(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "avatar file.png"
+            path.touch()
+            request = self.request(image_url="", avatar_path=path, output_dir=path.parent)
+            post = Mock(side_effect=[self.response(task_id="task"), self.response(status="done", video_url=self.video_url)])
+            with self.assertRaisesRegex(RuntimeError, "公网.*VOLC_OMNIHUMAN_UPLOAD_CMD"):
+                human.omnihuman_adapter(request, self.credentials, env={}, http_post=post)
+            post.assert_not_called()
+            env = {"VOLC_OMNIHUMAN_UPLOAD_CMD": "uploader --input={path} {filename}",
+                   "VOLC_OMNIHUMAN_PUBLIC_BASE_URL": "https://media.example.com/public"}
+            with patch.object(human.subprocess, "run", return_value=Mock(stdout="")) as upload:
+                human.omnihuman_adapter(request, self.credentials, env=env, http_post=post,
+                                       http_download=lambda url, path, timeout: path.write_bytes(b"mp4"))
+            self.assertEqual(upload.call_args.args[0], ["uploader", f"--input={path.resolve()}", path.name])
+            self.assertEqual(json.loads(post.call_args_list[0].args[2])["image_url"],
+                             "https://media.example.com/public/avatar%20file.png")
+
+    def test_builtin_is_opt_in(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.mp4"
+            with (patch.object(human, "omnihuman_adapter", return_value=path) as adapter,
+                  patch.object(human, "probe_clip") as probe):
+                result = human.generate_clip(self.request(), env=self.credentials, use_builtin=True)
+            adapter.assert_called_once()
+            probe.assert_called_once_with(path.resolve(), 0)
+            self.assertEqual(result.path, path.resolve())
+
+    def test_build_dry_run_plans_generation_and_local_cache_reaches_overlay(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            project = json.loads(SAMPLE.read_text(encoding="utf-8"))
+            scene = project["scenes"][0]
+            scene.update(clipProvider="omnihuman", clipImageUrl=self.image_url,
+                         clipAudioUrl=self.audio_url, clipPrompt="点头", clipStart=0.1)
+            project["scenes"] = [scene]
+            source = root / "project.json"
+            source.write_text(json.dumps(project), encoding="utf-8")
+            args = studio.parse_args(["--project-json", str(source), "--out-mp4", str(root / "result.mp4"),
+                                      "--work-dir", str(root / "work"), "--dry-run"])
+            clip = root / "work" / "clips" / f"{scene['id']}_omnihuman.mp4"
+
+            def generate(request, credentials, **kwargs):
+                self.assertEqual((request.image_url, request.audio_url, request.prompt),
+                                 (self.image_url, self.audio_url, "点头"))
+                self.assertEqual(request.output_dir, clip.parent)
+                clip.parent.mkdir(parents=True)
+                clip.write_bytes(b"mock mp4")
+                return clip
+
+            def render(project, timeline, run, fps, crf):
+                self.assertEqual(project["scenes"][0]["clipPath"], str(clip))
+                self.assertEqual(project["scenes"][0]["clipStart"], 0.1)
+                raise RuntimeError("遇到渲染入口")
+
+            audio_result = (None, {"scenes": [{"audioSamples": tts.SAMPLE_RATE}]}, [root / "a.wav"], [])
+            with (patch.dict(os.environ, {**self.credentials, "HOME": directory}, clear=True),
+                  patch.object(human, "omnihuman_adapter", side_effect=generate) as adapter,
+                  patch.object(human, "probe_clip") as probe,
+                  patch.object(studio, "prepare_audio", return_value=audio_result),
+                  patch.object(studio, "render_assets", side_effect=render)):
+                plan = studio.build(args)["scenes"][0]
+                self.assertTrue(plan["overlayOnly"])
+                self.assertTrue(plan["clipGeneration"]["configReady"])
+                self.assertEqual(plan["clipGeneration"]["status"], "will_generate")
+                self.assertFalse(clip.parent.exists())
+                adapter.assert_not_called()
+                probe.assert_not_called()
+                original_out = args.out_mp4
+                args.out_mp4 = clip
+                with self.assertRaisesRegex(ValueError, "覆盖 OmniHuman 分镜缓存"):
+                    studio.build(args)
+                args.out_mp4 = original_out
+                args.dry_run = False
+                for _ in range(2):
+                    with self.assertRaisesRegex(RuntimeError, "遇到渲染入口"):
+                        studio.build(args)
+                adapter.assert_called_once()
+                self.assertEqual(probe.call_count, 2)
 
 
 if __name__ == "__main__":

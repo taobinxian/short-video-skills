@@ -4,8 +4,8 @@
 Optional config keys: cut_ranges ([[start, end], ...]), subtitles ({start, end, text}),
 overlays ({start, end, type, path or text, optional source_start}), and zoom (boolean).
 Overlay paths are relative to the config. Use type broll for video, diagram for an
-image card, and callout for text. Real subtitle/callout rendering requires FFmpeg
-with libass. All timestamps are in seconds.
+image card, and callout for text. ASS subtitles and callouts are burned into the
+video when FFmpeg has libass. All timestamps are in seconds.
 """
 
 from __future__ import annotations
@@ -118,9 +118,11 @@ def _dialogue(style, start, end, lines, layer=0):
     return f"Dialogue: {layer},{_ass_time(start)},{_ass_time(end)},{style},,0,0,0,,{text}\n"
 
 
-def generate_ass_subtitles(segments, aspect="9:16") -> str:
+def generate_ass_subtitles(segments, aspect="9:16", overlays=(), *, margins=None, strip_trailing=False) -> str:
     width, height, bottom = CANVAS[aspect]
     left, right = (76, 126) if aspect == "9:16" else (112, 112)
+    if margins is not None:
+        left, right, bottom = margins
     font_size = 52 if aspect == "9:16" else 55
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -143,6 +145,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         start = max(previous_end, round(segment["start"] * 100))
         end = round(segment["end"] * 100)
         cues = split_subtitles(" ".join(segment["text"].split()))
+        if strip_trailing:
+            for cue in cues:
+                while cue:
+                    cue[-1] = cue[-1].rstrip(" ，、。；,.;")
+                    if cue[-1]:
+                        break
+                    cue.pop()
+            cues = [cue for cue in cues if cue]
         if end <= start or not cues:
             continue
         weights = [sum(len(characters(line)) for line in cue) for cue in cues]
@@ -154,22 +164,33 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             events.append(_dialogue("Subtitle", boundary, next_boundary, cue))
             boundary = next_boundary
         previous_end = end
+    for item in overlays:
+        if item["type"] == "callout":
+            cues = split_subtitles(" ".join(item["text"].split()))
+            if cues:
+                events.append(_dialogue("Callout", round(item["start"] * 100), round(item["end"] * 100),
+                                        cues[0], layer=1))
     return "".join(events)
 
 
-def probe_media(path):
-    info = json.loads(run_media(["ffprobe", "-v", "error", "-show_entries",
+def _input_options(restrict_input):
+    return ["-protocol_whitelist", "file", "-format_whitelist", "mov,matroska,webm"] if restrict_input else []
+
+
+def probe_media(path, *, restrict_input=False):
+    info = json.loads(run_media(["ffprobe", "-v", "error", *_input_options(restrict_input), "-show_entries",
                                  "format=duration:stream=codec_type", "-of", "json", str(path)]))
     if not any(stream["codec_type"] == "video" for stream in info["streams"]):
         raise ValueError("Input must contain a video stream.")
     return float(info["format"]["duration"]), any(stream["codec_type"] == "audio" for stream in info["streams"])
 
 
-def detect_silences(path, duration, silence_db, min_silence):
+def detect_silences(path, duration, silence_db, min_silence, *, restrict_input=False):
     result = subprocess.run(
-        ["ffmpeg", "-hide_banner", "-nostats", "-i", str(path), "-vn", "-af",
+        ["ffmpeg", "-hide_banner", "-nostats", *_input_options(restrict_input),
+         "-i", str(path), "-map", "0:a:0", "-vn", "-af",
          f"asetpts=PTS-STARTPTS,silencedetect=noise={silence_db}dB:d={min_silence}", "-f", "null", "-"],
-        capture_output=True, text=True,
+        capture_output=True, text=True, timeout=180,
     )
     if result.returncode:
         raise RuntimeError(f"Silence detection failed: {result.stderr[-1400:].strip()}")
@@ -206,37 +227,51 @@ def _ranges(value):
     return value
 
 
-def _burn_in(input_path, output, edl, ass, audio, zoom):
+def detect_subtitle_filter():
+    filters = run_media(["ffmpeg", "-hide_banner", "-filters"])
+    names = re.findall(r"^\s*\S+\s+(ass|subtitles)\s+V->V\b", filters, re.MULTILINE)
+    return next((name for name in ("ass", "subtitles") if name in names), None)
+
+
+def render_edit(input_path, output, edl, ass, audio, zoom, *, loudnorm=True,
+                subtitle_filter="auto", restrict_input=False) -> bool:
+    """Render the edit and report whether ASS events were burned into the video."""
+    has_events = "\nDialogue:" in ass
+    if has_events and subtitle_filter == "auto":
+        subtitle_filter = detect_subtitle_filter()
+    burned = has_events and subtitle_filter is not None
     width, height, _ = CANVAS[edl["aspect"]]
     duration = edl["edited_duration"]
     keep = edl["keep_segments"]
-    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", str(input_path)]
+    command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+               *_input_options(restrict_input), "-i", str(input_path)]
+    geometry = (f"fps={FPS},scale={width}:{height}:force_original_aspect_ratio=increase,"
+                f"crop={width}:{height},setsar=1")
     graph = []
     if len(keep) > 1:
-        graph.append(f"[0:v]split={len(keep)}" + "".join(f"[srcv{i}]" for i in range(len(keep))))
+        graph.append(f"[0:v:0]split={len(keep)}" + "".join(f"[srcv{i}]" for i in range(len(keep))))
         if audio:
-            graph.append(f"[0:a]asplit={len(keep)}" + "".join(f"[srca{i}]" for i in range(len(keep))))
+            graph.append(f"[0:a:0]asplit={len(keep)}" + "".join(f"[srca{i}]" for i in range(len(keep))))
     concat = []
     for i, span in enumerate(keep):
         start, end = span["start"], span["end"]
-        vsrc = f"srcv{i}" if len(keep) > 1 else "0:v"
+        vsrc = f"srcv{i}" if len(keep) > 1 else "0:v:0"
+        zoom_crop = (f",crop={int(width / 1.05) // 2 * 2}:{int(height / 1.05) // 2 * 2},scale={width}:{height},setsar=1"
+                     if zoom and i % 2 else "")
         graph.append(f"[{vsrc}]setpts=PTS-STARTPTS,trim=start={start}:end={end},setpts=PTS-STARTPTS,"
-                     f"setsar=1[v{i}]")
+                     f"{geometry}{zoom_crop}[v{i}]")
         concat.append(f"[v{i}]")
         if audio:
-            asrc = f"srca{i}" if len(keep) > 1 else "0:a"
-            graph.append(f"[{asrc}]asetpts=PTS-STARTPTS,atrim=start={start}:end={end},asetpts=PTS-STARTPTS[a{i}]")
+            asrc = f"srca{i}" if len(keep) > 1 else "0:a:0"
+            length = end - start
+            fade = min(0.015, length / 2)
+            graph.append(f"[{asrc}]asetpts=PTS-STARTPTS,atrim=start={start}:end={end},asetpts=PTS-STARTPTS,"
+                         f"afade=t=in:d={fade:.9f},afade=t=out:st={length - fade:.9f}:d={fade:.9f}[a{i}]")
             concat.append(f"[a{i}]")
     graph.append("".join(concat) + f"concat=n={len(keep)}:v=1:a={int(audio)}[cut]" + ("[audio]" if audio else ""))
-    if audio:
+    if audio and loudnorm:
         graph.append("[audio]loudnorm=I=-16:TP=-1.5:LRA=11,aresample=48000[aout]")
-    geometry = (f"fps={FPS},scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},setsar=1")
-    if zoom:
-        geometry += (f",zoompan=z='1+0.018*(1-cos(on/{FPS}/2))':x='iw/2-iw/zoom/2':"
-                     f"y='ih/2-ih/zoom/2':d=1:s={width}x{height}:fps={FPS}")
-    graph.append(f"[cut]{geometry}[base]")
-    base = "base"
+    base = "cut"
     index = 0
     for item in edl["overlays"]:
         if item["type"] == "callout":
@@ -266,19 +301,20 @@ def _burn_in(input_path, output, edl, ass, audio, zoom):
 
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         work = Path(directory)
-        burn = "ass=subtitles.ass," if "\nDialogue:" in ass else ""
+        burn = f"{subtitle_filter}=subtitles.ass," if burned else ""
         graph.append(f"[{base}]{burn}format=yuv420p[vout]")
         (work / "subtitles.ass").write_text(ass, encoding="utf-8")
         (work / "filters.txt").write_text(";\n".join(graph), encoding="utf-8")
         command += ["-filter_complex_threads", "2", "-filter_complex_script", "filters.txt", "-map", "[vout]"]
         if audio:
-            command += ["-map", "[aout]", "-c:a", "aac"]
+            command += ["-map", "[aout]" if loudnorm else "[audio]", "-c:a", "aac"]
         command += ["-t", str(duration), "-c:v", "libx264", "-preset", "veryfast", "-threads", "4",
                     "-movflags", "+faststart", "edited.mp4"]
-        result = subprocess.run(command, cwd=work, capture_output=True, text=True)
+        result = subprocess.run(command, cwd=work, capture_output=True, text=True, timeout=1800)
         if result.returncode:
             raise RuntimeError(f"FFmpeg editing failed: {result.stderr[-1800:].strip()}")
         (work / "edited.mp4").replace(output)
+    return burned
 
 
 def main(argv=None):
@@ -321,21 +357,19 @@ def main(argv=None):
         edited_subtitles = map_overlays_to_edited_timeline(subtitles, keep)
         edl = {"aspect": args.aspect, "duration": duration, "edited_duration": keep[-1]["edited_end"] if keep else 0,
                "keep_segments": keep, "silences": silences, "overlays": edited_overlays, "subtitles": edited_subtitles}
-        ass = generate_ass_subtitles(edited_subtitles, args.aspect)
-        for item in edited_overlays:
-            if item["type"] == "callout":
-                for cue in split_subtitles(" ".join(item["text"].split())):
-                    ass += _dialogue("Callout", round(item["start"] * 100), round(item["end"] * 100), cue, layer=1)
-                    break
+        ass = generate_ass_subtitles(edited_subtitles, args.aspect, edited_overlays)
         args.out.mkdir(parents=True, exist_ok=True)
         write_json(args.out / "edl.json", edl)
         (args.out / "subtitles.ass").write_text(ass, encoding="utf-8")
         if not args.dry_run:
             if not keep:
                 raise ValueError("The edit leaves no footage to render. See edl.json.")
-            _burn_in(args.input.resolve(), args.out / "edited.mp4", edl, ass, audio, config.get("zoom", True))
+            burned = render_edit(args.input.resolve(), args.out / "edited.mp4", edl, ass, audio,
+                                 config.get("zoom", True))
+            if "\nDialogue:" in ass and not burned:
+                print("FFmpeg lacks ASS support. Subtitles and callouts are in subtitles.ass.", file=sys.stderr)
         print(json.dumps(edl, ensure_ascii=False))
-    except (KeyError, TypeError, ValueError, OSError, RuntimeError) as exc:
+    except (KeyError, TypeError, ValueError, OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"talking_head_editor: {exc}", file=sys.stderr)
         return 1
     return 0

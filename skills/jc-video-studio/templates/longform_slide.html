@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=$width, height=$height, initial-scale=1">
+<title>$title</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { margin: 0; min-height: 100%; overflow: hidden; }
+  body { background: #15191f; font-family: "PingFang SC", "Noto Sans CJK SC", system-ui, sans-serif; }
+  .canvas {
+    --paper: #f8f1e5; --ink: #252521; --muted: #56584c; --accent: #a33b2d;
+    --track: #ddcdbd; --panel: #fff9ef; --line: #bcaa97; --strong: #76281e;
+    --left: 112px; --right: 112px; --top: 86px; --caption-bottom: 120px;
+    --caption-width: 970px; --title-size: 80px; --content-size: 40px; --diagram-height: 300px;
+    position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%) scale(var(--scale, 1));
+    width: calc($width * 1px); height: calc($height * 1px); color: var(--ink); background: var(--paper);
+    padding: var(--top) var(--right) 0 var(--left); overflow: hidden;
+  }
+  .dark-slate {
+    --paper: #222931; --ink: #fbf3e4; --muted: #c0c6c5; --accent: #f0aa8b;
+    --track: #424d58; --panel: #303a45; --line: #8795a1; --strong: #ffd3bf;
+  }
+  .canvas.portrait {
+    --left: 76px; --right: 144px; --top: 152px; --caption-bottom: 320px;
+    --caption-width: 870px; --title-size: 76px; --content-size: 42px; --diagram-height: 710px;
+  }
+  .heading-line, .badge {
+    display: flex; align-items: center; justify-content: space-between; gap: 24px;
+  }
+  .heading-line { min-height: 58px; color: var(--muted); font-size: 28px; font-weight: 650; }
+  .heading-line > span:nth-child(2) { margin-left: auto; white-space: nowrap; }
+  .badge { color: var(--ink); font-size: 25px; font-weight: 650; }
+  img.portrait { width: 57px; height: 57px; border-radius: 50%; object-fit: cover; }
+  .canvas.portrait .heading-line { gap: 18px; font-size: 25px; }
+  .canvas.portrait .heading-line > span:first-child { flex: 1 1 auto; }
+  .canvas.portrait .heading-line > span:first-child, .canvas.portrait .badge > span {
+    min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  }
+  .canvas.portrait .heading-line > span:nth-child(2), .canvas.portrait .badge {
+    flex: 0 0 auto; white-space: nowrap;
+  }
+  .canvas.portrait .badge { max-width: 46%; font-size: 24px; }
+  .canvas.portrait .badge > img { flex-shrink: 0; }
+  .chapter-progress { height: 7px; background: var(--track); margin: 16px 0 48px; border-radius: 9px; }
+  .chapter-progress span { display: block; height: 100%; background: var(--accent); border-radius: inherit; }
+  h1 {
+    margin: 0 0 38px; font-size: var(--title-size); line-height: 1.16; letter-spacing: -.03em;
+    font-family: "Songti SC", "Noto Serif CJK SC", Georgia, serif; text-wrap: balance; overflow-wrap: anywhere;
+  }
+  .takeaways {
+    list-style: none; margin: 0; padding: 0; display: grid; gap: 18px; grid-template-columns: 1fr 1fr;
+    font-size: var(--content-size); line-height: 1.35;
+  }
+  .canvas.portrait .takeaways { grid-template-columns: 1fr; gap: 22px; }
+  .takeaways li {
+    border-left: 6px solid var(--accent); background: var(--panel); border-radius: 5px 12px 12px 5px;
+    padding: 18px 24px; overflow-wrap: anywhere;
+  }
+  .canvas.portrait.lecture_ppt {
+    display: flex; flex-direction: column;
+    padding-bottom: calc(var(--caption-bottom) + 176px);
+  }
+  .canvas.portrait.lecture_ppt .stage {
+    display: flex; flex: 1; min-height: 0; flex-direction: column; justify-content: safe center; gap: 52px;
+  }
+  .canvas.portrait.lecture_ppt h1 { margin: 0; line-break: strict; word-break: normal; }
+  .canvas.portrait.lecture_ppt .takeaways { gap: 30px; }
+  .canvas.portrait.lecture_ppt .takeaways li {
+    display: grid; align-content: center; min-height: 132px; padding: 28px 30px;
+    border: 1px solid color-mix(in srgb, var(--line) 55%, transparent); border-left: 6px solid var(--accent);
+    box-shadow: 0 5px 12px rgba(20, 17, 13, .08);
+    text-wrap: pretty; line-break: strict; word-break: normal;
+  }
+  .diagram {
+    --column-gap: 68px; --row-gap: 48px;
+    position: relative; display: flex; flex-direction: column; justify-content: center;
+    gap: var(--row-gap); min-height: var(--diagram-height); padding: 24px 0;
+  }
+  .canvas.landscape .diagram[style*='--columns:5'] { --column-gap: 48px; }
+  .diagram-row {
+    display: flex; justify-content: center; gap: var(--column-gap); padding-inline: 20px;
+  }
+  .node {
+    position: relative; z-index: 1; display: grid; place-items: center; text-align: center;
+    flex: 0 0 calc((100% - (var(--columns) - 1) * var(--column-gap)) / var(--columns)); min-width: 0;
+    padding: 12px 20px; min-height: 64px; border: 2px solid var(--line); border-radius: 13px;
+    background: var(--panel); font-size: 34px; line-height: 1.2; font-weight: 650;
+    text-wrap: balance; word-break: keep-all; overflow-wrap: break-word;
+  }
+  .canvas.landscape .diagram[style*='--columns:5'] .node { font-size: 30px; padding: 14px 16px; min-height: 84px; }
+  .node.active { border-color: var(--accent); color: var(--strong); box-shadow: inset 0 0 0 2px var(--accent); }
+  .diagram-edges {
+    position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; pointer-events: none;
+  }
+  .diagram-markers { position: absolute; }
+  #arrow { fill: var(--line); }
+  #arrow-active { fill: var(--accent); }
+  .edge { fill: none; stroke: var(--line); stroke-width: 3; marker-end: url(#arrow); }
+  .edge.active { stroke: var(--accent); stroke-width: 4; marker-end: url(#arrow-active); }
+  .callout {
+    border-top: 2px solid var(--track); padding-top: 16px; margin-top: 16px; color: var(--strong);
+    font-size: 30px; line-height: 1.3; overflow-wrap: anywhere;
+  }
+  .subtitle {
+    position: absolute; left: var(--left); right: var(--right); bottom: var(--caption-bottom);
+    display: grid; place-items: center; color: #fff; font-size: 48px; font-weight: 650;
+  }
+  .subtitle span {
+    display: block; max-width: var(--caption-width); text-align: center; white-space: pre-line;
+    background: rgba(13, 19, 26, .89); line-height: 1.24; border-radius: 14px; padding: 12px 25px;
+  }
+  .subtitle span:empty { display: none; }
+</style>
+</head>
+<body>
+<main class="canvas $mode $theme $style">
+  <svg class="diagram-markers" width="0" height="0" aria-hidden="true">
+    <defs>
+      <marker id="arrow" markerWidth="12" markerHeight="10" refX="12" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+        <path d="M0 0L12 5 0 10Z"/>
+      </marker>
+      <marker id="arrow-active" markerWidth="12" markerHeight="10" refX="12" refY="5" orient="auto" markerUnits="userSpaceOnUse">
+        <path d="M0 0L12 5 0 10Z"/>
+      </marker>
+    </defs>
+  </svg>
+  <header>
+    <div class="heading-line"><span>$series</span><span>$chapter / $chapters</span>$badge</div>
+    <div class="chapter-progress" role="progressbar" aria-label="章节进度" aria-valuenow="$progress"><span style="width:$progress%"></span></div>
+  </header>
+  <div class="stage">
+    <h1>$title</h1>
+    $content
+  </div>
+  <div class="subtitle"><span></span></div>
+</main>
+<script type="application/json" id="scene-states">$states</script>
+<script>
+  const states = JSON.parse(document.getElementById("scene-states").textContent);
+  const canvas = document.querySelector(".canvas");
+  const caption = canvas.querySelector(".subtitle span");
+  const diagram = canvas.querySelector(".diagram");
+  const rows = Array.from(canvas.querySelectorAll(".diagram-row"));
+  const nodes = new Map(Array.from(canvas.querySelectorAll(".node"), node => [node.dataset.node, node]));
+  const edges = Array.from(canvas.querySelectorAll(".edge"));
+  const duration = $duration;
+  let preview;
+  let last;
+
+  function layout() {
+    const scale = Math.min(innerWidth / $width, innerHeight / $height);
+    canvas.style.setProperty("--scale", scale);
+    if (!edges.length) return;
+
+    const origin = diagram.getBoundingClientRect();
+    const bounds = element => {
+      const rect = element.getBoundingClientRect();
+      const left = (rect.left - origin.left) / scale;
+      const top = (rect.top - origin.top) / scale;
+      const width = rect.width / scale;
+      const height = rect.height / scale;
+      return { left, top, right: left + width, bottom: top + height, x: left + width / 2, y: top + height / 2 };
+    };
+    const rowBounds = rows.map(bounds);
+    const nodeBounds = new Map(Array.from(nodes, ([id, node]) => [id, bounds(node)]));
+    const halfGap = parseFloat(getComputedStyle(diagram).rowGap) / 2;
+    const inset = 8;
+
+    for (const edge of edges) {
+      const from = nodes.get(edge.dataset.from);
+      const to = nodes.get(edge.dataset.to);
+      const source = nodeBounds.get(edge.dataset.from);
+      const target = nodeBounds.get(edge.dataset.to);
+      const sourceRow = rows.indexOf(from.parentElement);
+      const targetRow = rows.indexOf(to.parentElement);
+      let points;
+
+      if (sourceRow === targetRow) {
+        const forward = source.x < target.x;
+        const adjacent = forward ? from.nextElementSibling === to : to.nextElementSibling === from;
+        if (adjacent) {
+          const start = forward ? source.right + inset : source.left - inset;
+          const end = forward ? target.left - inset : target.right + inset;
+          points = [[start, source.y], [end, source.y]];
+        } else {
+          const side = forward ? "top" : "bottom";
+          const direction = forward ? -1 : 1;
+          const gutter = rowBounds[sourceRow][side] + direction * halfGap;
+          points = [[source.x, source[side] + direction * inset], [source.x, gutter],
+                    [target.x, gutter], [target.x, target[side] + direction * inset]];
+        }
+      } else {
+        const down = sourceRow < targetRow;
+        const exit = down ? "bottom" : "top";
+        const entry = down ? "top" : "bottom";
+        const direction = down ? 1 : -1;
+        const start = [source.x, source[exit] + direction * inset];
+        const end = [target.x, target[entry] - direction * inset];
+        if (Math.abs(sourceRow - targetRow) === 1) {
+          const gutter = (rowBounds[sourceRow][exit] + rowBounds[targetRow][entry]) / 2;
+          points = [start, [source.x, gutter], [target.x, gutter], end];
+        } else {
+          // Traverse the side gutter to clear intervening portrait rows.
+          const width = origin.width / scale;
+          const side = source.x + target.x <= width ? 4 : width - 4;
+          const leave = rowBounds[sourceRow][exit] + direction * halfGap;
+          const enter = rowBounds[targetRow][entry] - direction * halfGap;
+          points = [start, [source.x, leave], [side, leave], [side, enter], [target.x, enter], end];
+        }
+      }
+      edge.setAttribute("points", points.map(point => point.join(",")).join(" "));
+    }
+  }
+
+  function draw(time) {
+    const current = states.findLast(state => state.start <= time) || states[0];
+    if (current === last) return;
+    last = current;
+    caption.textContent = current.lines.join("\n");
+    for (const [id, node] of nodes) node.classList.toggle("active", id === current.active);
+    for (const edge of edges) edge.classList.toggle("active", edge.dataset.from === current.active);
+  }
+
+  window.renderAt = time => {
+    cancelAnimationFrame(preview);
+    layout();
+    draw(time);
+  };
+  addEventListener("resize", layout);
+  document.fonts.ready.then(layout);
+  layout();
+  draw(0);
+  const started = performance.now();
+  function play(now) {
+    const time = (now - started) / 1000;
+    draw(time);
+    if (time < duration) preview = requestAnimationFrame(play);
+  }
+  preview = requestAnimationFrame(play);
+</script>
+</body>
+</html>

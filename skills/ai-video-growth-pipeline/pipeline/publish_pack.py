@@ -6,10 +6,19 @@ import re
 from pathlib import Path
 
 from .models import ProductBrief, StrategyReport
-from .rubric_gate import _redline, _supported_numbers
+from .rubric_gate import NUMERIC, _number_key, _redline, _supported_numbers
+from .text_cleaner import clean_script_text
 
 
 REDSEA_TAGS = {"#AI提效", "#育儿", "#人工智能", "#个人成长", "#生活方式", "#干货"}
+ARTICLE_SEQUENCE = re.compile(r"第\s*一(?=\s*(?:[步节层条章段项]|部分|阶段))|最[后初近]")
+ARTICLE_CLAIMS = re.compile(
+    r"全网\s*第\s*一"
+    r"|(?:提升|提高|增长|增加|节省|缩短|减少|降低|下降|提速)(?:[了约近达至]|\s)*"
+    r"(?:\d+(?:\.\d+)?|[一二两三四五六七八九十百千万]+)\s*[%％倍成]"
+    r"|(?:效率|转化率|销量|通过率|回购率|速度|效果)(?:直接)?(?:翻倍|翻番)"
+    r"|(?:\d+|[一二两三四五六七八九十百千万]+)\s*(?:分钟|秒)见效"
+)
 
 
 def _short(value: str, limit: int = 20) -> str:
@@ -61,6 +70,20 @@ def build_publish_meta(brief: ProductBrief, report: StrategyReport) -> str:
 
 标签：{tag_line}
 
+## Bilibili
+
+{title}
+
+{body}
+
+标签：{tag_line}
+
+## 微信公众号
+
+{title}
+
+{body}
+
 ## 置顶首评
 
 评论口令：{first_comment}
@@ -82,4 +105,64 @@ def validate_publish_meta(content: str, brief: ProductBrief) -> None:
 
 def write_publish_meta(path: Path, brief: ProductBrief, report: StrategyReport) -> Path:
     path.write_text(build_publish_meta(brief, report), encoding="utf-8")
+    return path
+
+
+def build_article_draft(title, sections, audience="", cta="") -> str:
+    """Turn narration into Markdown. Sections use title, narration (or text), and optional takeaways."""
+    def clean(value):
+        if not isinstance(value, str):
+            raise ValueError("文章字段必须为文本。")
+        return clean_script_text(value)["cleaned"]
+
+    heading = " ".join(clean(title).splitlines())
+    if not heading:
+        raise ValueError("文章需要标题。")
+    article = [f"# {heading}"]
+    sources = [heading]
+    if audience := clean(audience):
+        article.append(f"适合读者：{audience}")
+    count = 0
+    for count, section in enumerate(sections, 1):
+        if isinstance(section, str):
+            section = {"narration": section}
+        heading = " ".join(clean(section.get("title", f"第 {count} 节")).splitlines())
+        narration = clean(section.get("narration", section.get("text", "")))
+        takeaways = section.get("takeaways", section.get("bullets", []))
+        if not isinstance(takeaways, (list, tuple)):
+            raise ValueError("文章要点必须为列表。")
+        bullets = [" ".join(clean(value).splitlines()) for value in takeaways]
+        bullets = [re.sub(r"^[-*+]\s+", "", value) for value in bullets if value]
+        sources.extend((heading, narration, *bullets))
+        if not bullets and narration:
+            sentences = re.split(r"(?<=[。！？])\s*|(?<=[.!?])\s+", narration)
+            last = next(fragment for fragment in reversed(sentences) if fragment)
+            narration = narration[:narration.rfind(last)].rstrip()
+            bullets = [" ".join(last.splitlines())]
+        if not heading or not (narration or bullets):
+            raise ValueError(f"文章第 {count} 节需要标题及内容。")
+        article.append(f"## {heading}")
+        if narration:
+            article.append(narration)
+        if bullets:
+            article.append("\n".join(f"- {value}" for value in bullets))
+    if not count:
+        raise ValueError("文章至少需要一节。")
+    if cta := clean(cta):
+        article.append(cta)
+    content = "\n\n".join(article) + "\n"
+    if "\u625b" in content:
+        raise ValueError("文章含禁用字符 U+625B。")
+    supported = {_number_key(match.group()) for source in sources for match in NUMERIC.finditer(source)}
+    # Mask only structural language for the shared gate. The original copy is kept in the draft.
+    gate_text = ARTICLE_SEQUENCE.sub(lambda match: "序" * len(match.group()), content)
+    if ARTICLE_CLAIMS.search(content) or _redline(gate_text, supported):
+        raise ValueError("文章未通过极限词、虚数、隐私门禁。")
+    return content
+
+
+def write_article_draft(path: Path, title, sections, audience="", cta="") -> Path:
+    content = build_article_draft(title, sections, audience, cta)
+    path = Path(path)
+    path.write_text(content, encoding="utf-8")
     return path

@@ -32,9 +32,9 @@
    - **去念稿脚本与编程多音字防呆**：严禁「第一/第二/第三」PPT 排比腔；TTS 读音稿单独替换高频易读错词（如 **`一行` → `一航`** 防读成 `yī xíng`、`几行` → `几航`、`0.00` → `零点零零`），屏幕展示字幕保留原词（`一行 / 0.00 / AGENTS.md`）。分段合成后裁净死静音、高通滤波 65Hz、统一 `-15 LUFS`，拼出全片 `narration_full.wav` 与 2 段 `heygen_chunk1.m4a` / `heygen_chunk2.m4a`。
    - **音频格式红线**：本机 `/usr/local/bin/ffmpeg` 未编入 `libmp3lame`，**禁止转 `.mp3`**，直接上传 `.m4a` 至 `heygen asset create --file` 即可。
    - 离线调用缓存的 `mlx_whisper`（`whisper-large-v3-turbo`）提取词级时间戳，在代码里通过 `at_word(scene, "关键词")` 精确定位字幕切换、动效触发和 25–35 处程序化微音效（`pop / tick / stamp / whoosh / chime`）。
-2. **Digital Twin 引擎选型与成本真相（Step 2）**：
-   - 经实账实测：`avatar_v` 约 **`48 积分/分钟`**（2 分钟片单次 ~100 积分），而真视频 `digital_twin` 驱动 **`engine: {"type": "avatar_iv"}`** 仅约 **`8.5 积分/分钟`**（省 **5.6 倍**，2 分钟片仅约 16–18 积分！）。
-   - **默认统一使用 `engine: {"type": "avatar_iv"}`**（仅在重要对外旗舰片且明确批准预算时才升级 `avatar_v`）；严禁回退单图驱动 `type: "image"`（~20 cr/min 且肩颈僵硬）。
+2. **Digital Twin 引擎选型与成本真相（Step 2，2026-12-17 实账校准）**：
+   - 经真实账单逐笔实测：`1080p avatar_v` 约 **`48 积分/分钟`**；`1080p avatar_iv` 约 **`30–34 积分/分钟`**（2 分 24 秒含语音实扣 `83` 积分，比 `avatar_v` 省约 30%）；`720p avatar_iv` 约 **`8.5 积分/分钟`**（省积分最极致，适合中段缩画框/竖屏快速测试）。
+   - **默认统一使用 `engine: {"type": "avatar_iv"}`**（追求最高清晰度用 `1080p`，追求极致省积分用 `720p`；仅重要对外旗舰片获批预算才升 `avatar_v`）；严禁回退单图驱动 `type: "image"`（~20 cr/min 且肩颈僵硬）。
    - 总长 > 60 秒时拆成 **2 路并行**生成 `chunk1.mp4` / `chunk2.mp4` 缩短一半等待时间；**每一步必须做文件存在与体积缓存检查**（已下好的 `chunk*.mp4` 与拼好的 `jc_twin_full.mp4` 永不重复调云端、0 积分浪费）。
 
 ---
@@ -67,4 +67,4 @@
 
 ## 五、断点续跑与下一阶段精进方向
 
-- **防超时断点架构与架构拍板（方案 A 定型）**：经 4 套渲染架构实测对比（全 30fps HyperFrames / 透明 `.mov` 分层 / 稀疏帧采样 / 53 帧硬切），拍板默认坚持 **方案 A（全 30fps HyperFrames + 离线 GSAP `--workers 6 -q standard` + CoreML 局部 ProRes 4444 + `h264_videotoolbox`）**，以约 15–20 分钟全自动耗时换取最高视觉动效质感；所有生产工程拆为 4 个独立幂等脚本（`step1_voice_c.py` → `step2_avatar_iv.py` → `step3_hyperframes.py` → `step4_deliver.py`），在 IM 无头模式下将 `step2`（云端+CoreML ~7min）与 `step3+render+step4`（~9–10min）分轮执行，避开单轮 15 分钟超时红线，中间产物全部落盘复用。
+- **防超时断点架构与架构拍板（方案 A 定型）**：经 4 套渲染架构实测对比（全 30fps HyperFrames / 透明 `.mov` 分层 / 稀疏帧采样 / 53 帧硬切），拍板默认坚持 **方案 A（全 30fps HyperFrames + 离线 GSAP `--workers 8 -q standard` + CoreML 局部 ProRes 4444 + `h264_videotoolbox`）**，换取最高视觉动效质感；所有生产工程拆为 4 个独立幂等脚本（`step1_voice_c.py` → `step2_avatar_iv.py` → `step3_hyperframes.py` → `step4_deliver.py`）。**铁律：IM 桥接单轮硬超时为 20 分钟，严禁把 HeyGen 云端等待、CoreML 抠像（2 段冷启动合计 ~7 min）与 4000+ 帧 HyperFrames 渲染串在同一轮阻塞执行**——必须严格拆轮或脱离对话进程独立后台执行，且利用 HyperFrames 内容寻址帧缓存（`<tmpdir>/hyperframes-extract-cache-<uid>`）和中间产物落盘做到零浪费断点续跑。

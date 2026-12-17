@@ -1,4 +1,4 @@
-# HyperFrames + GSAP + HeyGen Avatar V 全链路工程实战手册
+# HyperFrames + GSAP + HeyGen Digital Twin 黄金最优全链路工程手册
 
 > 本手册基于 Mac mini（Apple M4）真实跑通 1080p 30fps 成片全流程后的实测经验沉淀，专为消除编码器报错、浏览器软渲卡顿、IM 无头超时与重复扣积分而编写。
 
@@ -21,18 +21,20 @@
      2. `curl -sf -X PUT "<upload_url>"`（带全量 `upload_headers`，不加额外头）`--upload-file <file>`
      3. **`heygen asset complete create <asset_id> -d '{}'`**（**必填 `-d '{}'`，省略会报 usage_error**）
      4. `heygen avatar create -d '{"type":"digital_twin","name":"...","file":{"type":"asset_id","asset_id":"..."},"avatar_group_id":"..."}'`
-   - 4 分钟 1080p 底片云端训练约耗时 10–15 分钟，轮询 `heygen avatar looks get <look_id>` 至 `status: "completed"` 并核实 `supported_api_engines` 包含 `avatar_v`。
+   - 4 分钟 1080p 底片云端训练约耗时 10–15 分钟，轮询 `heygen avatar looks get <look_id>` 至 `status: "completed"` 并核实 `supported_api_engines` 包含 `avatar_iv` 与 `avatar_v`，同时记录自带克隆 `default_voice_id`。
 
 ---
 
-## 二、配音定轴、Avatar V 并行生成与断点缓存
+## 二、去念稿配音定轴、`avatar_iv` 省积分并行与断点缓存
 
-1. **配音与时间轴（Step 1）**：
-   - 豆包 2.0 `seed-icl-2.0` 个人克隆音默认 **`speech_rate=18`**（约 `1.18x` 紧凑自然语速），分段合成后裁净首尾死静音、高通滤波 65Hz、统一 `-15 LUFS`，拼出全片 `narration_full.wav` 与 2 段约 60s 的 `heygen_chunk1.m4a` / `heygen_chunk2.m4a`。
+1. **聊天体配音、多音字防呆与时间轴（Step 1）**：
+   - **首选配音（盲测优胜，去念稿味）**：使用 HeyGen 真视频数字人自带克隆音走 **`heygen voice speech create --voice-id <CLONED_VOICE_ID> --engine elevenlabs --language zh --speed 1.15`**（结尾 `1.12`），实测自然聊天感远胜豆包 2.0 且仅约 `1–2 积分/分钟`；豆包 2.0 `seed-icl-2.0`（`speech_rate=18`）保留作零积分备用。
+   - **去念稿脚本与编程多音字防呆**：严禁「第一/第二/第三」PPT 排比腔；TTS 读音稿单独替换高频易读错词（如 **`一行` → `一航`** 防读成 `yī xíng`、`几行` → `几航`、`0.00` → `零点零零`），屏幕展示字幕保留原词（`一行 / 0.00 / AGENTS.md`）。分段合成后裁净死静音、高通滤波 65Hz、统一 `-15 LUFS`，拼出全片 `narration_full.wav` 与 2 段 `heygen_chunk1.m4a` / `heygen_chunk2.m4a`。
    - **音频格式红线**：本机 `/usr/local/bin/ffmpeg` 未编入 `libmp3lame`，**禁止转 `.mp3`**，直接上传 `.m4a` 至 `heygen asset create --file` 即可。
    - 离线调用缓存的 `mlx_whisper`（`whisper-large-v3-turbo`）提取词级时间戳，在代码里通过 `at_word(scene, "关键词")` 精确定位字幕切换、动效触发和 25–35 处程序化微音效（`pop / tick / stamp / whoosh / chime`）。
-2. **Digital Twin 引擎选型与并行（Step 2）**：
-   - 真视频训练的 `digital_twin` 首选 **`engine: {"type": "avatar_v", "more_blinking": true}`**（HeyGen v3 最高保真自参考动作与口型引擎，保留实拍自然手势和环境光）；严禁回退单图驱动 `type: "image"`。
+2. **Digital Twin 引擎选型与成本真相（Step 2）**：
+   - 经实账实测：`avatar_v` 约 **`48 积分/分钟`**（2 分钟片单次 ~100 积分），而真视频 `digital_twin` 驱动 **`engine: {"type": "avatar_iv"}`** 仅约 **`8.5 积分/分钟`**（省 **5.6 倍**，2 分钟片仅约 16–18 积分！）。
+   - **默认统一使用 `engine: {"type": "avatar_iv"}`**（仅在重要对外旗舰片且明确批准预算时才升级 `avatar_v`）；严禁回退单图驱动 `type: "image"`（~20 cr/min 且肩颈僵硬）。
    - 总长 > 60 秒时拆成 **2 路并行**生成 `chunk1.mp4` / `chunk2.mp4` 缩短一半等待时间；**每一步必须做文件存在与体积缓存检查**（已下好的 `chunk*.mp4` 与拼好的 `jc_twin_full.mp4` 永不重复调云端、0 积分浪费）。
 
 ---
@@ -65,5 +67,4 @@
 
 ## 五、断点续跑与下一阶段精进方向
 
-- **防超时断点架构**：所有生产工程严格拆为 4 个独立幂等脚本（`step1_audio.py` → `step2_avatar_and_matting.py` → `step3_build_hyperframes.py` → `step4_mix_and_deliver.py`），中间产物（`narration_full.wav`、`jc_twin_full.mp4`、`punch*_fg.mov`、`hf_rendered_raw.mp4`、`mixed_audio.m4a`）全部落盘复用，任何一步中断都可秒级从断点续跑。
-- **下一阶段 3× 提速演进（可选）**：当纯全屏口播段（无复杂全屏转场，仅叠加静态/轻动效字幕和卡片）占比超过 40% 时，可仅用 HyperFrames 渲染需要复杂动效的章节或透明覆盖层，再用 FFmpeg 硬件叠加到 `jc_twin_full.mp4`，有望将 2 分钟 1080p 全链路压缩到 **3–4 分钟**内。
+- **防超时断点架构与架构拍板（方案 A 定型）**：经 4 套渲染架构实测对比（全 30fps HyperFrames / 透明 `.mov` 分层 / 稀疏帧采样 / 53 帧硬切），拍板默认坚持 **方案 A（全 30fps HyperFrames + 离线 GSAP `--workers 6 -q standard` + CoreML 局部 ProRes 4444 + `h264_videotoolbox`）**，以约 15–20 分钟全自动耗时换取最高视觉动效质感；所有生产工程拆为 4 个独立幂等脚本（`step1_voice_c.py` → `step2_avatar_iv.py` → `step3_hyperframes.py` → `step4_deliver.py`），在 IM 无头模式下将 `step2`（云端+CoreML ~7min）与 `step3+render+step4`（~9–10min）分轮执行，避开单轮 15 分钟超时红线，中间产物全部落盘复用。

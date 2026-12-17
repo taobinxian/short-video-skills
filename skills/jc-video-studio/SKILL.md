@@ -1,6 +1,6 @@
 ---
 name: jc-video-studio
-description: 为「JC聊AI」制作或微调多画幅（16:9 代码动效 / 4:3 杂志分章 / 9:16 竖屏）短视频成片与双尺寸封面，内置 HyperFrames + 离线 GSAP 代码动效、HeyGen Avatar V 真视频数字人、Apple M4 CoreML 局部前景抠像、豆包 2.0 紧凑克隆配音与硬件加速出片标准。 Build or revise 16:9 / 4:3 / 9:16 narrated shorts, HyperFrames+GSAP kinetic motion videos, Avatar V digital-twin composites, and covers.
+description: 为「JC聊AI」制作或微调多画幅（16:9 代码动效 / 4:3 杂志分章 / 9:16 竖屏）短视频成片与双尺寸封面，内置 HyperFrames + 离线 GSAP 全 30fps 代码动效、HeyGen Digital Twin（默认 avatar_iv 省 5.6 倍积分）真视频数字人、Apple M4 CoreML 局部前景抠像、HeyGen ElevenLabs 去念稿聊天体克隆配音（含编程多音字防呆）与硬件加速出片标准。 Build or revise 16:9 / 4:3 / 9:16 narrated shorts, HyperFrames+GSAP kinetic motion videos, Digital Twin composites, and covers.
 ---
 
 # JC聊AI 短视频工作台
@@ -88,8 +88,10 @@ python3 scripts/omnihuman_cli.py --image-url https://media.example.com/avatar.pn
    - **严禁使用 HeyGen 单图驱动（`type: "image"`）及中段静态照片假冒数字人**（实测肩颈焊死一眼假且贵 2.4 倍）。
    - **人物来源只认两种**：① **真人实拍原片**（0 积分天花板）；② **用 1–2 分钟真视频训练的 HeyGen `digital_twin`**（`type: "avatar"`，约 `8.5 积分/分钟` 全程真口型）。
    - **拍摄背景自然真实即可（不强求素白墙、不强求领夹麦）**：优先自然光有景深的真实书房/工位（无隐私杂物）、胸上中近景平视镜头、配活跃自然胸前手势与清晰收音；克隆/配音语速默认 **`1.15x ~ 1.25x`** 紧凑利落，消除慢朗诵腔。
-4. **配音稿与展示字幕严格双轨分离 + 离线字级对齐**：
-   - 音频配音稿（给豆包 2.0 `seed-icl-2.0` 整段连贯合成）可把易读错符号转汉字（`零点零零`、`一点五`、`坑一`）；屏幕展示字幕必须精校为规范符号（`0.00`、`1.5`、`坑 1`、`AGENTS.md`），严禁拿 TTS 读音稿直接上屏。
+4. **去念稿聊天体脚本 + 配音稿/字幕严格双轨分离 + 编程多音字防呆**：
+   - **彻底去书面念稿味**：严禁「第一/第二/第三」书面排比 PPT 句式；口播统一写成像工位上跟同事聊天（自问自答、停顿反问、自然反应词「结果呢 / 你猜怎么着 / 这就跟…一样」）。
+   - **默认首选配音引擎（盲测优胜）**：优先使用 HeyGen 真视频数字人自带克隆音走 **`--engine elevenlabs --language zh --speed 1.15`**（收尾 `1.12`），最自然、零播音腔且仅约 `1–2 积分/分钟`；豆包 2.0 `seed-icl-2.0`（`speech_rate=18`）作零积分备用。
+   - **多音字防呆与双轨分离**：音频配音稿必须规避中文编程多音字与符号误读（如 **`一行` → 写 `一航`** 防读成 `yī xíng`、`几行` → `几航`、`0.00` → `零点零零`、`1.5` → `一点五`）；屏幕展示字幕必须精校为标准符号与字词（`一行`、`0.00`、`1.5`、`AGENTS.md`），严禁拿 TTS 读音稿直接上屏。
    - 用本机离线 `mlx_whisper` 对齐毫秒起止；字幕严守 **单行 4–14 字、彻底去标点、中英文加空格、高对比暗胶囊纯白字（可选单处关键词高亮）**。
 5. **精简高效出片闭环（代码前置防撞，免强制多轮抽帧）**：
    - **① 脚本两轮门禁**：先过 `eval-prompt-loop` 精简 2 轮 Rubric 打分（全部维度 ≥ 4/5），压缩在 1.5–3 分钟。
@@ -97,19 +99,19 @@ python3 scripts/omnihuman_cli.py --image-url https://media.example.com/avatar.pn
    - **③ 代码级防撞护栏 + 动效渲染**：在 HTML/CSS/GSAP 或渲染脚本中直接硬约束 4 条防撞红线（**叠层按时退场 / 严禁侵入底部字幕安全区 / 画面标语不整句重复字幕原文 / 卡片不遮挡核心图表**），优先使用本机已装好的 **`hyperframes`（v0.10.46）+ 离线 `templates/gsap.min.js`**（配合 `hyperframes check --json` 纯程序化自动校验布局重叠与对比度，0 额外看图耗时；局部 1.5–2.5s 背后大字用 `hyperframes remove-background` 走 CoreML 抠像）或 Playwright + FFmpeg 30fps 合成（静态遮罩 PNG 必加 `-loop 1 -framerate 30`）；按精确时长嵌入真人/真视频数字人（付费调用前确认口播与方案，不浪费积分）。
    - **④ 声学混音与轻校验直出**：混入 BGM 与微音效并归一化至 `-16 LUFS`，用 `ffprobe` 核实分辨率、帧率、总时长与音轨后，同步输出高清母片与 ≤15 MB 飞书版直接交付；**不再强制执行成片后多帧抽取与子代理看图循环**（仅在本人主动要求排查画面异常或涉家庭实拍隐私脱敏时按需抽帧检查）。
 
-## 2.7 HyperFrames + GSAP + Avatar V 全链路实操铁律（2026-12-17 实战固化）
+## 2.7 HyperFrames + GSAP + Digital Twin 黄金最优全链路铁律（2026-12-17 实测定型）
 
 > 完整命令、参数与排错细节见本技能 [references/hyperframes_pipeline_guide.md](references/hyperframes_pipeline_guide.md)，每次启动 16:9 / 4:3 代码动效工程前必读。
 
 1. **底片与 Digital Twin 训练**：拍底片务必 **16:9 横屏 1080p 30fps、关闭 iPhone HDR（直出 8-bit Rec.709 SDR）、眼平平视拍至胸口下方**；上传前 FFmpeg 烤正 `rotation=-180`、掐头去尾并控在 **< 200 MB**；清代理直连 `~/.local/bin/heygen`，复用已 `consent_status: "accepted"` 的本人分组直传 S3（`asset complete create <id> -d '{}'` 必填 `-d '{}'`），免重录授权视频。
-2. **配音与 Avatar V 并行**：豆包 2.0 `seed-icl-2.0` 默认 `speech_rate=18`（约 `1.18x`），**音频直传 `.m4a` 严禁转 `.mp3`**（本机 FFmpeg 无 `libmp3lame`）；真视频 `digital_twin` 首选 **`engine: {"type": "avatar_v", "more_blinking": true}`**，> 60 秒拆 2 路并行生成并严格落盘复用缓存（0 重复扣积分）。
+2. **去念稿配音 + `avatar_iv` 省积分并行**：默认采用 **HeyGen 数字人克隆音 `--engine elevenlabs --language zh --speed 1.15`** 合成聊天体口播（含编程多音字替换如 `一行→一航`）；**音频直传 `.m4a` 严禁转 `.mp3`**（本机 FFmpeg 无 `libmp3lame`）。真视频 `digital_twin` **默认首选 `engine: {"type": "avatar_iv"}`**（实测约 **`8.5 积分/分钟`**，比 `avatar_v` 的 `~48 积分/分钟` 省 **5.6 倍**，仅重要对外旗舰片获批预算才切 `avatar_v`），> 60 秒拆 2 路并行生成并严格落盘复用缓存（0 重复扣积分）。
 3. **本地 CoreML 局部抠像路线**：本机 FFmpeg **无 `libvpx-vp9`**，`hyperframes remove-background` **严禁输出 `.webm`**，一律只对 2–3 处 2 秒「背后大字」短片输出无损透明 **ProRes 4444 `.mov`**（走 M4 CoreML），并在最终 FFmpeg 阶段按 `crop=1920:920:0:0`（避开底部字幕安全区）直接叠加。
-4. **HyperFrames 零报错与 3× 提速硬规**：
-   - 引用离线 `templates/gsap.min.js`、`hyperframes.json` 置 `autoProxy: false`；
+4. **方案 A（全 30fps HyperFrames + GSAP）零报错与硬件封装硬规**：
+   - 经 4 套渲染架构对比定型为 **方案 A（全 30fps HyperFrames + 离线 `templates/gsap.min.js`，拒绝牺牲动效丝滑度的低帧稀疏采样或硬切 PNG）**，`hyperframes.json` 置 `autoProxy: false`；
    - `<video class="clip" data-start=...>` **严禁嵌套在带 `data-start` 的外层容器内**；
    - 被 GSAP 驱动的元素 **CSS 禁写初始 `transform:`**（统一用 `gsap.set(...)` 初始化，视频居中用 Flex），位移只用 GPU `x/y` 禁动画 `left/top`；
-   - **严禁在 1080p `<video>` 上叠 `backdrop-filter: blur()`**（防 Chromium 退化软渲导致 20 分钟超时），改用 `rgba(17,21,29,0.93)` 高对比实底卡；
-   - 渲染前跑 `hyperframes lint --json` 确认为 `0 error`，渲染固定开 **`--workers 6 -q standard`**，最终封装与飞书压缩统一使用 Apple Silicon 硬件编码 **`-c:v h264_videotoolbox`**；工程拆为 4 个幂等脚本确保任意节点中断均可秒级断点续跑。
+   - **严禁在 1080p `<video>` 上叠 `backdrop-filter: blur()`**（防 Chromium 退化软渲导致超时），改用 `rgba(17,21,29,0.93)` 高对比实底卡；
+   - 渲染前跑 `hyperframes lint --json` 确认为 `0 error`，渲染固定开 **`--workers 6 -q standard`**，最终封装与飞书压缩统一使用 Apple Silicon 硬件编码 **`-c:v h264_videotoolbox`**；工程拆为 4 个幂等脚本确保任意节点中断均可秒级断点续跑，且每轮阻塞任务控在 12 分钟以内防 IM 桥接超时。
 
 ## 3. 准备项目配置
 

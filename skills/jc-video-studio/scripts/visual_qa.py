@@ -34,14 +34,32 @@ def validate_shot_cadence(shots: Sequence[dict[str, Any]], *, max_hold_s: float 
 
 
 def assert_no_overlay_spoiler(overlays: Sequence[dict[str, Any]], cues: Sequence[dict[str, Any]]) -> None:
-    """Fail build if any text overlay starts earlier than the cue whose words it reveals."""
+    """Fail build if any text overlay starts before its spoken cue OR contradicts the cue's spoken words."""
+    import re
+    import sync_guard
+
     errs: list[str] = []
     for ov in overlays:
         cue_idx = int(ov["cue_idx"])
         ov_s = float(ov["s"])
-        cue_s = float(cues[cue_idx]["s"])
+        cue = cues[cue_idx]
+        cue_s = float(cue["s"])
         if ov_s < cue_s - 0.08:
             errs.append(f"overlay '{ov.get('id')}' starts at {ov_s:.3f}s before spoken cue#{cue_idx} ({cue_s:.3f}s)")
+        ov_text = str(ov.get("text") or "").strip()
+        if ov_text:
+            norm_ov = sync_guard.normalize_cn_numbers(ov_text)
+            norm_tts = sync_guard.normalize_cn_numbers(str(cue.get("tts") or cue.get("sub") or ""))
+            # Remove pure punctuation/spaces; verify >=80% of overlay characters actually appear in spoken cue
+            ov_chars = [ch for ch in norm_ov if not re.match(r"[\s\W_]", ch)]
+            if ov_chars and norm_tts:
+                hits = sum(1 for ch in ov_chars if ch in norm_tts)
+                cov = hits / len(ov_chars)
+                if cov < 0.80:
+                    errs.append(
+                        f"overlay '{ov.get('id')}' text mismatch ({cov*100:.0f}% < 80%): "
+                        f"overlay='{ov_text}' vs spoken='{cue.get('tts')}'"
+                    )
     if errs:
         raise RuntimeError("VISUAL_SPOILER_FAIL:\n" + "\n".join(errs))
 

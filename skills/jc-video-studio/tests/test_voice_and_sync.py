@@ -120,10 +120,19 @@ class VoiceAndSyncGuardTests(unittest.TestCase):
         self.assertEqual(out[1]["trig"], "")
 
     def test_visual_qa_spoiler_and_cadence_guards(self):
-        cues = [{"s": 0.0, "e": 1.8}, {"s": 1.85, "e": 3.5}]
-        visual_qa.assert_no_overlay_spoiler([{"id": "line2", "cue_idx": 1, "s": 1.85}], cues)
+        cues = [
+            {"s": 0.0, "e": 1.8, "tts": "写代码比去年快三倍，"},
+            {"s": 1.85, "e": 3.5, "tts": "结果年底绩效拿个 C。"},
+        ]
+        visual_qa.assert_no_overlay_spoiler([
+            {"id": "line1", "cue_idx": 0, "s": 0.0, "text": "写代码快三倍"},
+            {"id": "line2", "cue_idx": 1, "s": 1.85, "text": "年底绩效拿 C？"},
+        ], cues)
         with self.assertRaises(RuntimeError):
             visual_qa.assert_no_overlay_spoiler([{"id": "line2_early", "cue_idx": 1, "s": 0.05}], cues)
+        # Mismatched overlay text ("写接口" vs spoken "写代码") must be blocked!
+        with self.assertRaises(RuntimeError):
+            visual_qa.assert_no_overlay_spoiler([{"id": "wrong_word", "cue_idx": 0, "s": 0.0, "text": "写接口快三倍"}], cues)
         warns = visual_qa.validate_shot_cadence([{"sc": "s1", "shot": "wide", "start": 0.0, "end": 9.0}], max_hold_s=6.5)
         self.assertEqual(len(warns), 1)
 

@@ -103,7 +103,22 @@ def transcribe_words(source, model):
             try:
                 from faster_whisper import WhisperModel
             except ImportError as exc:
-                raise ValueError("Install mlx-whisper or faster-whisper to use --whisper-model.") from exc
+                import shutil as _shutil, subprocess as _sp, json as _json
+                if _shutil.which("uv"):
+                    code = (
+                        "import json, sys, mlx_whisper\n"
+                        "res = mlx_whisper.transcribe(sys.argv[1], path_or_hf_repo=sys.argv[2], word_timestamps=True, verbose=False)\n"
+                        "out = [[w['start'], w['end'], w['word']] for s in res.get('segments', []) for w in s.get('words', [])]\n"
+                        "sys.stdout.write(json.dumps(out, ensure_ascii=False))\n"
+                    )
+                    proc = _sp.run(
+                        ["uv", "run", "--python", "3.12", "--with", "mlx-whisper", "python3", "-c", code, str(source), str(model)],
+                        capture_output=True,
+                        text=True,
+                    )
+                    if proc.returncode == 0 and proc.stdout.strip():
+                        return [(float(a), float(b), str(w)) for a, b, w in _json.loads(proc.stdout)]
+                raise ValueError("Install mlx-whisper (or run via `uv run --python 3.12 --with mlx-whisper`) or faster-whisper to use --whisper-model.") from exc
             recognizer = WhisperModel(str(model), device="cpu", compute_type="int8", local_files_only=True)
             segments, _ = recognizer.transcribe(str(source), word_timestamps=True)
             return [(word.start, word.end, word.word) for segment in segments for word in (segment.words or [])]

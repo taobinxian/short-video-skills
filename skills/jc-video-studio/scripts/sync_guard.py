@@ -259,6 +259,17 @@ def assert_all_cues_waveform_onset(
         lead_sil = (first_sp - i0) * 0.01
         if lead_sil > max_lead_silence_s:
             errs.append(f"#{c.get('idx', '?')} s={c['s']:.3f}s lead_silence={lead_sil:.2f}s > {max_lead_silence_s:.2f}s | '{c['sub']}'")
+        # Also block 2-clause merged subtitles (with space/comma separator) that have >=240ms internal breath pause
+        if not c.get("hide_sub") and (" " in c["sub"] or re.search(r"[，：；？！、]", c.get("tts", "")[:-1])):
+            best_p, run = 0.0, 0
+            for k in range(first_sp, i1 + 1):
+                if env[k] < 0.010:
+                    run += 1
+                    best_p = max(best_p, run * 0.01)
+                else:
+                    run = 0
+            if best_p >= 0.24:
+                errs.append(f"#{c.get('idx', '?')} s={c['s']:.3f}s internal_pause={best_p:.2f}s >= 0.24s (unsplit 2-clause sub!) | '{c['sub']}'")
     if errs:
         raise RuntimeError(f"SYNC_AUDIT_FAIL: EARLY_SUBTITLE ({len(errs)}/{len(cues)} cues start during silence!):\n" + "\n".join(errs[:15]))
 
@@ -312,8 +323,14 @@ def verify_rendered_sync(
         if abs(head_lag_ms) > max_lag_ms or abs(tail_lag_ms) > max_lag_ms:
             raise RuntimeError(f"SYNC_AUDIT_FAIL: audio lag vs voice.wav head={head_lag_ms:+d}ms tail={tail_lag_ms:+d}ms > {max_lag_ms}ms")
 
-    # Pick 6 representative cues (prefer >= 6 chars so Whisper short-clip bleed doesn't skew)
-    anchor_idxs = sorted({min(len(lines) - 1, max(0, int(len(lines) * f))) for f in (0.04, 0.20, 0.40, 0.60, 0.80, 0.95)})
+    # Pick 6 representative cues across duration (snap to nearest cue with >=4 spoken chars so 1-char interjections don't skew Whisper)
+    long_idxs = [i for i, ln in enumerate(lines) if len(normalize_cn_numbers(ln["sub"])) >= 4]
+    if not long_idxs:
+        long_idxs = list(range(len(lines)))
+    anchor_idxs = sorted({
+        min(long_idxs, key=lambda i: abs(i - int(len(lines) * f)))
+        for f in (0.04, 0.20, 0.40, 0.60, 0.80, 0.95)
+    })
     anchors = [(idx, round((lines[idx]["s"] + lines[idx]["e"]) / 2.0, 3), lines[idx]) for idx in anchor_idxs]
 
     # 3. Playwright deterministic tl.seek(t) (DEFAULT suppressEvents=true!) DOM subtitle check

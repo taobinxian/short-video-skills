@@ -23,7 +23,8 @@ description: 真人实拍口播视频智能精剪与包装技能（FFmpeg 静音
 ## 3. CLI 速查
 
 ```bash
-python3 scripts/smart_edit.py analyze --input raw.mp4 --out workdir --silence-sec 0.45
+# 启用 --whisper-model 字级转写时推荐经 uv run 调用（脚本亦内置了 uv run 自动回退）：
+uv run --python 3.12 --with mlx-whisper python3 scripts/smart_edit.py analyze --input raw.mp4 --out workdir --silence-sec 0.45
 python3 scripts/smart_edit.py render --input raw.mp4 --segments workdir/segments.json \
   --out workdir/output --title "标题" --aspect 9:16 --zoom --loudnorm --export-article
 ```

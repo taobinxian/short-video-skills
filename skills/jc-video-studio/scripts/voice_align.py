@@ -20,6 +20,7 @@ import re
 import struct
 import subprocess
 import tempfile
+import unicodedata
 import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -116,10 +117,38 @@ def _to_simplified(text: str) -> str:
     return _T2S.convert(text) if _T2S else text
 
 
+def _int_to_cn_pinyin(tok: str) -> list[tuple[str, str]]:
+    """Map Arabic digits to spoken Chinese pinyin (10->shi, 15->shi wu, 20->er shi, 2027->er ling er qi)."""
+    d_map = {"0": "ling", "1": "yi", "2": "er", "3": "san", "4": "si",
+             "5": "wu", "6": "liu", "7": "qi", "8": "ba", "9": "jiu"}
+    tok = unicodedata.normalize("NFKC", tok)
+    if not tok.isascii() or not tok.isdigit():
+        return [(tok, tok)]
+    if len(tok) == 4 and tok.startswith(("19", "20")):  # Years read digit-by-digit
+        return [(d, d_map[d]) for d in tok]
+    n = int(tok)
+    if n == 0:
+        return [("0", "ling")]
+    if n < 10:
+        s_n = str(n)
+        return [(s_n, d_map[s_n])]
+    if n < 20:
+        out = [("10", "shi")]
+        if n % 10:
+            out.append((str(n % 10), d_map[str(n % 10)]))
+        return out
+    if n < 100:
+        out = [(str(n // 10), d_map[str(n // 10)]), ("10", "shi")]
+        if n % 10:
+            out.append((str(n % 10), d_map[str(n % 10)]))
+        return out
+    return [(d, d_map[d]) for d in tok]
+
+
 def _tokenize_phonetic(text: str) -> list[dict[str, Any]]:
     """Convert text into phonetic units (1 per CJK char or ASCII word/digit) with syllable keys."""
-    s = _to_simplified(text)
-    s = re.sub(r"([一二两三四五六七八九十几多逐半百千0-9])航", r"\1行", s)
+    s = unicodedata.normalize("NFKC", _to_simplified(text))
+    s = re.sub(r"([一二两三四五六七八九十百千几多逐半每0-9])航", r"\1行", s)
     units: list[dict[str, Any]] = []
     i = 0
     while i < len(s):
@@ -129,7 +158,6 @@ def _tokenize_phonetic(text: str) -> list[dict[str, Any]]:
             continue
         if _CJK_RE.match(ch):
             py = lazy_pinyin(ch, style=Style.NORMAL)[0].lower()
-            # Map common CJK digit homophones consistently
             units.append({"char": ch, "py": py, "weight": 1.0})
             i += 1
         elif ch.isalnum():
@@ -137,12 +165,9 @@ def _tokenize_phonetic(text: str) -> list[dict[str, Any]]:
             while j < len(s) and s[j].isalnum():
                 j += 1
             tok = s[i:j].lower()
-            # Expand pure ASCII digits/letters into light phonetic tokens
             if tok.isdigit():
-                for d in tok:
-                    d_py = {"0": "ling", "1": "yi", "2": "er", "3": "san", "4": "si",
-                            "5": "wu", "6": "liu", "7": "qi", "8": "ba", "9": "jiu"}.get(d, d)
-                    units.append({"char": d, "py": d_py, "weight": 0.9})
+                for ch_d, py_d in _int_to_cn_pinyin(tok):
+                    units.append({"char": ch_d, "py": py_d, "weight": 0.9})
             else:
                 units.append({"char": tok, "py": tok, "weight": max(1.0, min(2.2, len(tok) * 0.45))})
             i = j
@@ -264,36 +289,83 @@ def _snap_to_valley(t: float, env: list[float], hop_s: float, window_s: float = 
 
 
 def _whisper_beat_words(beat_specs: list[dict[str, Any]], model: str = DEFAULT_WHISPER_MODEL) -> list[list[dict[str, Any]]]:
-    """Run offline mlx_whisper once across all beats (passing initial_prompt=beat_tts per beat!)."""
-    py_code = """
-import json, sys, mlx_whisper
+    """Run offline mlx_whisper across beats (with per-WAV sidecar JSON cache so re-runs are instant!)."""
+    results: list[list[dict[str, Any]] | None] = [None] * len(beat_specs)
+    todo: list[tuple[int, dict[str, Any], Path]] = []
+    for idx, sp in enumerate(beat_specs):
+        wav_p = Path(sp["wav"])
+        cache_p = wav_p.with_suffix(".asr.json")
+        if cache_p.is_file() and cache_p.stat().st_mtime >= wav_p.stat().st_mtime:
+            try:
+                cached = json.loads(cache_p.read_text(encoding="utf-8"))
+                if cached.get("prompt") == sp["prompt"] and cached.get("model") == model:
+                    results[idx] = cached["words"]
+                    continue
+            except Exception:
+                pass
+        todo.append((idx, sp, cache_p))
+
+    if todo:
+        py_code = """
+import json, sys, wave, struct, math, tempfile, subprocess
+from pathlib import Path
+import mlx_whisper
+
+def wav_last_speech(wav_path):
+    with wave.open(wav_path, "rb") as wf:
+        sr, nch, nf = wf.getframerate(), wf.getnchannels(), wf.getnframes()
+        raw = wf.readframes(nf)
+    s = struct.unpack(f"<{nf*nch}h", raw)
+    hop = int(sr * 0.01) * nch
+    last_t = 0.0
+    for k in range(0, len(s), hop):
+        c = s[k:k+hop]
+        if c and (math.sqrt(sum(x*x for x in c)/len(c))/32768.0) >= 0.012:
+            last_t = (k / nch) / sr + 0.01
+    return last_t
+
+def run_tr(wav_path, model, prompt=None, cond_prev=False):
+    kw = dict(path_or_hf_repo=model, language="zh", word_timestamps=True, condition_on_previous_text=cond_prev)
+    if prompt:
+        kw["initial_prompt"] = prompt
+    res = mlx_whisper.transcribe(wav_path, **kw)
+    return [{"w": (w.get("word") or "").strip(), "s": float(w["start"]), "e": float(w["end"])}
+            for seg in res.get("segments", []) for w in seg.get("words", []) if (w.get("word") or "").strip()]
+
 specs = json.loads(sys.argv[1])
 model = sys.argv[2]
 all_words = []
 for sp in specs:
-    res = mlx_whisper.transcribe(
-        sp["wav"],
-        path_or_hf_repo=model,
-        language="zh",
-        word_timestamps=True,
-        initial_prompt=sp["prompt"],
-        condition_on_previous_text=False,
-    )
-    words = []
-    for seg in res.get("segments", []):
-        for w in seg.get("words", []):
-            txt = (w.get("word") or "").strip()
-            if txt:
-                words.append({"w": txt, "s": float(w["start"]), "e": float(w["end"])})
+    wav_p = sp["wav"]
+    last_sp = wav_last_speech(wav_p)
+    words = run_tr(wav_p, model, prompt=sp["prompt"], cond_prev=False)
+    # Guard against Whisper early <|endoftext|> truncation!
+    if (not words) or (words[-1]["e"] < last_sp - 0.65):
+        words2 = run_tr(wav_p, model, prompt=None, cond_prev=True)
+        if words2 and ((not words) or words2[-1]["e"] > words[-1]["e"]):
+            words = words2
+    # If tail is STILL truncated, slice the uncovered tail and stitch timestamps
+    if words and words[-1]["e"] < last_sp - 0.65:
+        cut_s = words[-1]["e"] + 0.04
+        with tempfile.TemporaryDirectory() as td:
+            tail_wav = str(Path(td) / "tail.wav")
+            subprocess.run(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{cut_s:.3f}", "-i", wav_p, tail_wav], check=True)
+            tail_w = run_tr(tail_wav, model, prompt=None, cond_prev=True)
+            for w in tail_w:
+                words.append({"w": w["w"], "s": round(w["s"] + cut_s, 3), "e": round(w["e"] + cut_s, 3)})
     all_words.append(words)
 print(json.dumps(all_words, ensure_ascii=False))
 """
-    out = subprocess.check_output(
-        ["uv", "run", "--python", "3.12", "--with", "mlx-whisper", "python", "-c", py_code,
-         json.dumps(beat_specs, ensure_ascii=False), model],
-        text=True,
-    ).strip().splitlines()[-1]
-    return json.loads(out)
+        out = subprocess.check_output(
+            ["uv", "run", "--python", "3.12", "--with", "mlx-whisper", "python", "-c", py_code,
+             json.dumps([sp for _, sp, _ in todo], ensure_ascii=False), model],
+            text=True,
+        ).strip().splitlines()[-1]
+        fresh = json.loads(out)
+        for (idx, sp, cache_p), words in zip(todo, fresh):
+            results[idx] = words
+            cache_p.write_text(json.dumps({"model": model, "prompt": sp["prompt"], "words": words}, ensure_ascii=False), encoding="utf-8")
+    return [r or [] for r in results]
 
 
 def _deglue_word_start(ws: float, we: float, env: list[float], hop_s: float) -> float:
@@ -326,6 +398,87 @@ def _deglue_word_start(ws: float, we: float, env: list[float], hop_s: float) -> 
     # Also strip pure leading silence right at i_s
     first_act = next((m for m in range(i_s, active_end + 1) if env[m] >= 0.015), i_s)
     return round(first_act * hop_s, 3)
+
+
+def split_clause_cues(cues: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Auto-split any cue containing an internal clause pause (，：；？！。) into atomic single-breath cues.
+
+    Eliminates the #1 perceptual 'subtitle faster than voice' issue where a 2-clause subtitle shows
+    its second half ~1.0s before the narrator finishes the comma pause and speaks it.
+    Preserves `orig_idx` on each sub-cue and keeps `sfx`/`trig` on the first sub-cue only.
+    """
+    out: list[dict[str, Any]] = []
+    for pos, c in enumerate(cues):
+        tts = c["tts"]
+        sub = c["sub"]
+        orig_idx = c.get("orig_idx", pos)
+        # Split tts on clause punctuation (，：；？！。) AND also on '、' when both sides are >= 3 spoken chars
+        parts = re.split(r"(?<=[，：；？！。])", tts)
+        expanded: list[str] = []
+        for p in parts:
+            if "、" in p:
+                sub_p = re.split(r"(?<=、)", p)
+                # Only split on '、' when every piece has >= 3 spoken chars (splits '导四张表、复制粘贴两小时', keeps '一、二或三' & '规格、规则')
+                if len(sub_p) > 1 and all(len(sync_guard.normalize_cn_numbers(x)) >= 3 for x in sub_p if x.strip()):
+                    expanded.extend(sub_p)
+                    continue
+            expanded.append(p)
+        parts = [p for p in expanded if p.strip()]
+        # Merge trailing tiny fragments (<2 spoken chars) back, or skip split if only 1 real clause
+        merged: list[str] = []
+        for p in parts:
+            norm_p = sync_guard.normalize_cn_numbers(p)
+            if not norm_p:
+                if merged:
+                    merged[-1] += p
+                continue
+            merged.append(p)
+        if len(merged) <= 1 or c.get("hide_sub"):
+            out.append({**c, "orig_idx": orig_idx})
+            continue
+
+        # Map each tts clause cleanly onto its exact verbatim slice of `sub`!
+        sub_slices: list[str] = []
+        sub_rem = sub.strip()
+        ok = True
+        for pi, t_part in enumerate(merged):
+            if pi == len(merged) - 1:
+                sub_slices.append(sub_rem.strip())
+                break
+            target_norm = sync_guard.normalize_cn_numbers(t_part)
+            # Find shortest prefix of sub_rem whose normalized form equals target_norm
+            found_k = -1
+            for k in range(1, len(sub_rem) + 1):
+                if sync_guard.normalize_cn_numbers(sub_rem[:k]) == target_norm:
+                    # Prefer stopping right before whitespace if next char is space
+                    if k < len(sub_rem) and sub_rem[k].isspace():
+                        found_k = k
+                        break
+                    found_k = k
+                    break
+            if found_k <= 0 or not sub_rem[found_k:].strip():
+                ok = False
+                break
+            sub_slices.append(sub_rem[:found_k].strip())
+            sub_rem = sub_rem[found_k:].strip()
+
+        if not ok or any(not s for s in sub_slices):
+            out.append({**c, "orig_idx": orig_idx})
+            continue
+
+        hl = c.get("hl", "")
+        for pi, (tp, sp) in enumerate(zip(merged, sub_slices)):
+            sub_c = {**c, "tts": tp, "sub": sp, "orig_idx": orig_idx}
+            if pi > 0:
+                # Avoid firing SFX or animations twice on split sub-cues
+                if "sfx" in sub_c:
+                    sub_c["sfx"] = ""
+                if "trig" in sub_c:
+                    sub_c["trig"] = ""
+            if "hl" in sub_c:
+                sub_c["hl"] = hl if (hl and hl in sp) else ""
+            out.append(sub_c)
+    return out
 
 
 def align_cues_in_beat(
@@ -552,7 +705,15 @@ def build_aligned_narration(
         ]
       }
     """
-    # 1. Hard pre-TTS verbatim & beat-length check
+    # 1. Auto-split any 2-clause comma cues into atomic single-breath cues, then verify 100% verbatim!
+    norm_beats: list[dict[str, Any]] = []
+    running_orig = 0
+    for b in beats:
+        tagged = [{**c, "orig_idx": c.get("orig_idx", running_orig + k)} for k, c in enumerate(b["cues"])]
+        running_orig += len(b["cues"])
+        norm_beats.append({**b, "cues": split_clause_cues(tagged)})
+    beats = norm_beats
+
     all_pairs = [(c["tts"], c["sub"]) for b in beats for c in b["cues"]]
     sync_guard.assert_verbatim_cues(all_pairs, max_sub_width=17)
 
@@ -638,6 +799,7 @@ def build_aligned_narration(
 
     timeline = {"duration": total_dur, "fps": 30, "beats": out_beats, "cues": out_cues, "lines": out_cues}
     sync_guard.assert_timeline_invariants(timeline)
+    sync_guard.assert_all_cues_waveform_onset(timeline, out_voice_wav)
     return timeline
 
 

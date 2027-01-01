@@ -1,6 +1,6 @@
 ---
 name: video-transcribe
-description: 把短视频平台（头条/B站/抖音/小红书/微博/YouTube/任意网页 video 元素）的 URL 转写成中文/英文文字稿。先试 yt-dlp，不行就用 agent-browser 抓 network 拿底层 MP4 流，再用 mlx-whisper 转写。触发词：转写视频、视频文字稿、视频转文字、提取视频文案、视频字幕、短视频转写、transcribe video、video to text、extract video transcript。
+description: 把短视频平台（头条/B站/抖音/小红书/微博/YouTube/任意网页 video 元素）的 URL 转写成中文/英文文字稿。先试 yt-dlp，不行就用 agent-browser 抓 network 拿底层 MP4 流，再用 mlx-whisper 转写。Use when 用户提供外部视频 URL 需要转写文字稿或时间戳字幕时触发。Do NOT use for 抖音开放平台已授权自有账号作品管理（用 douyin-open-cli）。
 ---
 
 # Video Transcribe
@@ -29,7 +29,7 @@ description: 把短视频平台（头条/B站/抖音/小红书/微博/YouTube/�
 |---|---|---|
 | `yt-dlp` | `brew install yt-dlp` | 先验式下载（成功就跳过 step 2-3） |
 | `ffmpeg` / `ffprobe` | `brew install ffmpeg` | 探测时长、必要时转码 |
-| `mlx-whisper` (Apple Silicon) 或 `openai-whisper` (其它) | `pip install mlx-whisper` / `pip install -U openai-whisper` | 转写 |
+| `mlx-whisper` (Apple Silicon) 或 `openai-whisper` (其它) | 本机推荐直接用 `uv run --python 3.12 --with mlx-whisper python3 ...`（免污染全局环境） | 转写 |
 | `agent-browser` | 已通过 agent-browser skill 提供 | 抓 network 视频流 |
 
 `mlx-whisper` 在 Apple Silicon 上比 `openai-whisper` 快 4-5×（走 Metal GPU）。其它平台用 `openai-whisper` + CUDA。
@@ -111,9 +111,12 @@ ffprobe -v error -show_entries format=duration,size,bit_rate \
 ffmpeg -headers "Referer: <PAGE_HOST>" -i "<M3U8_URL>" -vn -acodec copy /tmp/audio.mp4
 ```
 
-### Step 4: mlx-whisper 转写
+### Step 4: mlx-whisper 转写（使用 `uv run` 免环境报错）
 
-```python
+> 注意：本机默认系统 `python3` 未全局安装 `mlx_whisper`，直接跑裸 `python3` 会报 `ModuleNotFoundError`，统一通过 `uv run --python 3.12 --with mlx-whisper` 执行：
+
+```bash
+uv run --python 3.12 --with mlx-whisper python3 - <<'PY'
 import mlx_whisper, json, time
 t0 = time.time()
 result = mlx_whisper.transcribe(
@@ -135,6 +138,7 @@ with open('/tmp/transcript.txt', 'w', encoding='utf-8') as f:
 with open('/tmp/transcript.srt-ish.txt', 'w', encoding='utf-8') as f:
     for s in result['segments']:
         f.write(f"[{s['start']:.1f}-{s['end']:.1f}] {s['text'].strip()}\n")
+PY
 ```
 
 **三个关键参数**：

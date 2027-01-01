@@ -1,6 +1,6 @@
 ---
 name: jc-video-studio
-description: 通用多画幅（16:9 / 9:16 / 4:3）叙事短视频与中视频合成引擎（自然段落配音 + 拼音单调 DP 强制对齐 + HyperFrames/GSAP 30fps 动效 + 双图质检与成片音画验尸）。Use when 把定稿脚本合成配音、制作动效/漫画/数字人成片与封面时触发。Do NOT use for 纯写口播稿（用 short-video-script-director）、真人直拍精剪（用 talking-head-smart-edit）、网页产品 Demo 演示（用 focus-explainer-video）或双娃家庭讲题（用 kids-mistake-video）。
+description: 通用多画幅（16:9 / 9:16 / 4:3）叙事短视频与中视频合成引擎（自然段落配音 + 拼音单调 DP 强制对齐 + HyperFrames/GSAP 30fps 动效 + 双图质检与成片音画验尸）。Use when 把定稿脚本合成配音、制作动效/漫画/数字人成片与封面时触发。Do NOT use for 纯写口播稿（用 short-video-script-director）、真人直拍精剪（用 talking-head-smart-edit）、网页产品 Demo 演示（用 focus-explainer-video）、AI 双人对白分段提示词（用 ai-dialogue-director）、点名小源动效库编号动效（用 xiaoyuan-motion-library）或双娃家庭讲题（用 kids-mistake-video）。
 ---
 
 # 通用视频制片引擎 (`jc-video-studio`)
@@ -16,9 +16,9 @@ description: 通用多画幅（16:9 / 9:16 / 4:3）叙事短视频与中视频�
 
 ## 2. 通用 5 步制片闭环（顺序严禁倒置）
 
-1. **脚本逻辑与评测门禁**：先走 `eval-prompt-loop` 完成 ≤30 秒 2 轮 Rubric（钩子、逻辑与用词一致性、节奏、脱敏），确认无缩略别扭词（如“中 10 分钟”）与前后术语飘移后再合成。
+1. **脚本逻辑与硬伤门禁**：对外口播先走 `eval-prompt-loop`（确定性红线 + 独立只读 subagent 挑刺，禁同会话表演性自评；确认无缩略别扭词与术语飘移，首稿零硬伤直接放行，不强改自然语感）。
 2. **自然段落配音 + 强制字级对齐（`scripts/voice_align.py`）**：
-   - 将脚本按自然意群分为 **45–95 字（2–4 句、约 8–15 秒，硬上限 110 字）** 的段落节拍，内部预拆 `≤16` 可见字语义短句 `(sub, tts)`。
+   - 将脚本按自然意群分为 **45–95 字（2–4 句、约 8–15 秒，硬上限 110 字）** 的段落节拍，内部预拆 `≤16` 可见字语义短句 `(sub, tts)`；**遇逗号/分号等内部气口停顿自动拆成单气口短字幕**（绝不把两半句合屏，杜绝后半句提前 1 秒亮屏）。
    - 段落内用真实中文标点（`，。？`，每段 `！` ≤1 个）一口气合成，保留完整人声语流与呼吸（豆包 2.0 快打 `speech_rate=10–13` / 精讲 `5–8`，HeyGen ElevenLabs `speed=1.12–1.18`）；段间按同题 `0.15–0.22s`、换幕 `0.30–0.45s` 留气口。
    - 用语音门控响度 + 擦音安全裁剪（`-45 dBFS`，前 `40ms` / 后 `80ms`）+ 整数 PCM 帧拼接（0 漂移），再以离线 Whisper + 拼音单调 DP + 声学能量谷吸附（`±80ms`）生成三层 `timeline.json`（`beats/cues/words`）和 `-16 LUFS` 零延迟混音 `narration.wav`。
 3. **渲前素材双校验（`scripts/visual_qa.py` Sheet 1）**：

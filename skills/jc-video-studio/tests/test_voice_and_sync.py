@@ -108,6 +108,17 @@ class VoiceAndSyncGuardTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 sync_guard.assert_all_cues_waveform_onset({"cues": [{"idx": 1, "s": 1.45, "e": 2.90, "sub": "提前出字"}]}, wav)
 
+    def test_split_clause_cues_eliminates_two_clause_early_display(self):
+        cues = [
+            {"tts": "中间十分钟，写五航规格和红线；", "sub": "中间 10 分钟 写 5 行规格和红线", "sfx": "ding", "trig": "t2", "hl": "中间 10 分钟"},
+            {"tts": "评论区直接扣一、二或三，", "sub": "评论区直接扣 1 2 3", "sfx": "ding", "trig": "cta", "hl": "扣 1 2 3"},
+        ]
+        out = voice_align.split_clause_cues(cues)
+        self.assertEqual([c["sub"] for c in out], ["中间 10 分钟", "写 5 行规格和红线", "评论区直接扣 1 2 3"])
+        self.assertEqual(out[0]["sfx"], "ding")
+        self.assertEqual(out[1]["sfx"], "")
+        self.assertEqual(out[1]["trig"], "")
+
     def test_visual_qa_spoiler_and_cadence_guards(self):
         cues = [{"s": 0.0, "e": 1.8}, {"s": 1.85, "e": 3.5}]
         visual_qa.assert_no_overlay_spoiler([{"id": "line2", "cue_idx": 1, "s": 1.85}], cues)

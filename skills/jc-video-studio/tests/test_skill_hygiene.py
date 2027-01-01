@@ -13,6 +13,7 @@ PUBLIC_MEDIA_SKILLS = [
     "short-video-script-director",
     "focus-explainer-video",
     "talking-head-smart-edit",
+    "ai-dialogue-director",
 ]
 GENERIC_LEAK_RE = re.compile(
     r"/Users/[A-Za-z0-9._-]+|sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|192\.168\.\d+\.\d+|100\.\d+\.\d+\.\d+"

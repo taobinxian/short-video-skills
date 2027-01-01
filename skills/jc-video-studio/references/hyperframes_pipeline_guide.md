@@ -17,7 +17,7 @@
 ## 二、真人底片与 HeyGen Digital Twin 规范
 
 1. **底片要求**：16:9 横屏 1080p 30fps、**关闭 iPhone HDR**（直出 8-bit Rec.709 SDR）、眼平中景、录 2–4 分钟且句间留 1–2 秒闭嘴微笑停顿；上传前 FFmpeg 烤正旋转并控在 `< 200 MB`。
-2. **免重复授权直传**：清代理直连 `heygen` CLI，复用已通过 `consent_status: "accepted"` 的本人 `avatar_group_id`；S3 三步上传的完成指令必须传 `-d '{}'`（`heygen asset complete create <id> -d '{}'`）。
+2. **免重复授权直传**：清代理直连 `~/.local/bin/heygen` CLI（非登录 Shell 需显式写绝对路径或导出 `PATH="$HOME/.local/bin:$PATH"`），复用已通过 `consent_status: "accepted"` 的本人 `avatar_group_id`；S3 三步上传的完成指令必须传 `-d '{}'`（`~/.local/bin/heygen asset complete create <id> -d '{}'`）。
 3. **引擎与缓存**：严禁单图驱动（`type: "image"`）；真视频 `digital_twin` 默认首选 `engine: {"type": "avatar_iv"}`（省积分，>60s 拆 2 路并行），所有下载片段严格落盘复用缓存防重复扣费；本机无 `libmp3lame`，音轨直接传 `.m4a`。
 4. **防 20 分钟桥接超时**：严禁将 HeyGen 云端等待、本地 CoreML 抠像与长片全量 HyperFrames 渲染串在同一轮阻塞执行，按阶段落盘断点续跑。
 

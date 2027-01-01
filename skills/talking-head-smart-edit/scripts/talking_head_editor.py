@@ -19,8 +19,86 @@ import subprocess
 import sys
 import tempfile
 
-from build_short_video import characters, split_subtitles, write_json
-from tts_providers import run_media
+import unicodedata
+
+SENTENCE_END = "。！？!?；;…"
+CLAUSE_END = "，、：,:"
+CLOSING = "”’」』）】》〉〕])"
+NO_LINE_START = SENTENCE_END + CLAUSE_END + CLOSING
+
+
+def characters(text):
+    units = []
+    for char in text:
+        joins_previous = (
+            unicodedata.category(char).startswith("M")
+            or char == "\u200d" or "\U0001f3fb" <= char <= "\U0001f3ff"
+            or (units and units[-1].endswith("\u200d"))
+        )
+        is_flag = "\U0001f1e6" <= char <= "\U0001f1ff"
+        pairs_flag = is_flag and units and len(units[-1]) == 1 and "\U0001f1e6" <= units[-1] <= "\U0001f1ff"
+        if units and (joins_previous or pairs_flag):
+            units[-1] += char
+        else:
+            units.append(char)
+    return units
+
+
+def split_subtitles(text):
+    units = characters(text.strip())
+    clauses, start, idx = [], 0, 0
+    while idx < len(units):
+        if units[idx] in SENTENCE_END or units[idx] in CLAUSE_END:
+            end = idx + 1
+            while end < len(units) and units[end] in NO_LINE_START:
+                end += 1
+            clauses.append(units[start:end])
+            start = idx = end
+        else:
+            idx += 1
+    if start < len(units):
+        clauses.append(units[start:])
+
+    def ends_sentence(segment):
+        for ch in reversed(segment):
+            if ch in CLOSING:
+                continue
+            return ch in SENTENCE_END
+        return False
+
+    lines = []
+    for clause in clauses:
+        if len(clause) <= 14:
+            if lines and not ends_sentence(lines[-1]) and len(lines[-1]) + len(clause) <= 14:
+                lines[-1] = lines[-1] + clause
+            else:
+                lines.append(clause)
+        else:
+            rem = list(clause)
+            while len(rem) > 14:
+                cut = 14
+                if rem[cut] in NO_LINE_START:
+                    while cut > 1 and rem[cut] in NO_LINE_START:
+                        cut -= 1
+                    cut = max(cut, 1)
+                lines.append(rem[:cut])
+                rem = rem[cut:]
+            if rem:
+                lines.append(rem)
+    rendered = ["".join(line) for line in lines]
+    return [rendered[i:i + 2] for i in range(0, len(rendered), 2)]
+
+
+def write_json(path, data):
+    path.write_text(json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+
+
+def run_media(args):
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(f"{Path(args[0]).name} 失败：{result.stderr.strip()[-1400:]}")
+    return result.stdout
+
 
 
 CANVAS = {"9:16": (1080, 1920, 320), "16:9": (1920, 1080, 120)}

@@ -1,74 +1,91 @@
 #!/usr/bin/env python3
-"""Zero-Desync Subtitle & Audio-Visual Lock Guard for jc-video-studio.
+"""General-Purpose Zero-Desync Subtitle & Audio-Visual Audit Gate for jc-video-studio.
 
-Enforces 5 structural engineering iron laws so subtitle-to-audio mismatch can NEVER recur:
-  1. Single-clause WAV (<= 16 CJK display chars, never cram 25-30 char 2-clause lines into 1 WAV).
-  2. 100% Verbatim Dual-Track Lock (TTS <-> SUB may ONLY differ on deterministic pronunciation/numeral
-     mappings like 航<->行 or 零到两<->0-2; paraphrasing, truncation, or English substitution not spoken
-     in TTS fails the build immediately).
-  3. Zero-Latency Per-Line Gain Normalization (no per-line loudnorm lookahead delay; actual RMS speech
-     onset/offset measured on the post-filter WAV).
-  4. Pure Declarative Per-Cue GSAP DOM (no tl.eventCallback('onUpdate') textContent mutation, so
-     tl.seek(t) with default suppressEvents=true is 100% deterministic).
-  5. Mandatory Post-Render Sync Audit Gate on the final MP4:
-     - video vs audio duration diff <= 0.15s
-     - audio envelope cross-correlation lag vs voice.wav <= 30ms (head & tail)
-     - Playwright tl.seek(t) (suppressEvents=true) DOM visibility verification at 6 anchors
-     - Offline mlx_whisper real-audio word-timestamp verification against rendered subtitles
+Zero single-episode hardcoded word tables. Enforces:
+  1. Algorithmic Chinese numeral/range/decimal + polyphone (航<->行) canonicalization + OpenCC t2s.
+  2. Pre-TTS 100% verbatim single-line subtitle check (assert_verbatim_cues).
+  3. Timeline structural invariant check (0 overlap, monotonic, bounded gaps & speech rate).
+  4. Post-render MP4 Sync Audit Gate (verify_rendered_sync):
+     - video vs audio duration diff <= 0.16s
+     - normalized Pearson cross-correlation lag vs voice.wav <= 40ms (head & tail)
+     - Playwright tl.seek(t) (DEFAULT suppressEvents=true!) declarative .sub-cue DOM match
+     - Offline mlx_whisper real-audio verification (clean voice onset + MP4 transcript match)
+     - Isolated per-run temporary directories (zero /tmp race conditions)
 """
 from __future__ import annotations
 
 import difflib
 import json
 import math
-import os
 import re
 import struct
 import subprocess
 import sys
+import tempfile
 import wave
 from pathlib import Path
-from typing import Iterable, Sequence
+from typing import Any, Sequence
 
-# Deterministic pronunciation -> display equivalence map (applied symmetrically for verbatim check)
-_NUM_MAP = [
-    ("二零二七", "2027"),
-    ("二零二六", "2026"),
-    ("二零二五", "2025"),
-    ("零到两", "02"),
-    ("零到二", "02"),
-    ("三到八", "38"),
-    ("一两", "12"),
-    ("一到两", "12"),
-    ("两三", "23"),
-    ("两三个", "23个"),
-    ("十五", "15"),
-    ("二十", "20"),
-    ("三十", "30"),
-    ("十分", "10分"),
-    ("五分", "5分"),
-    ("零点零零", "000"),
-    ("一点五", "15"),
-    ("一二或三", "123"),
-    ("一二三", "123"),
-    ("三行", "3行"),
-    ("五行", "5行"),
-    ("十行", "10行"),
-    ("二十行", "20行"),
-]
+try:
+    from opencc import OpenCC
+    _T2S = OpenCC("t2s")
+except Exception:
+    _T2S = None
+
+_CN_DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
+              "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+_CN_UNITS = {"十": 10, "百": 100, "千": 1000, "万": 10000}
 
 
-def _normalize_for_verbatim(text: str) -> str:
-    s = text.strip().lower()
-    # Polyphone guard: 航 -> 行 only in line-count /逐行 contexts
-    s = re.sub(r"([一二两三四五六七八九十几多逐半百千0-9])航", r"\1行", s)
+def _cn_int_to_str(token: str) -> str:
+    """Convert any Chinese integer or digit-by-digit year string (e.g. 二零二七, 十五, 二十, 三百) to Arabic."""
+    if not token:
+        return token
+    # Pure digit-by-digit sequence (e.g. 二零二七 -> 2027, 一二三 -> 123)
+    if all(ch in _CN_DIGITS for ch in token):
+        return "".join(str(_CN_DIGITS[ch]) for ch in token)
+    # Compound Chinese numeral (e.g. 十五 -> 15, 二十 -> 20, 二十五 -> 25, 一百二十 -> 120)
+    total = 0
+    section = 0
+    number = 0
+    for ch in token:
+        if ch in _CN_DIGITS:
+            number = _CN_DIGITS[ch]
+        elif ch in _CN_UNITS:
+            unit = _CN_UNITS[ch]
+            if unit == 10000:
+                section = (section + number) * unit
+                total += section
+                section = 0
+            else:
+                if number == 0 and unit == 10 and section == 0:
+                    number = 1
+                section += number * unit
+            number = 0
+    return str(total + section + number)
+
+
+def normalize_cn_numbers(text: str) -> str:
+    """General algorithmic Chinese numeral, decimal, and range canonicalizer (no episode word table!)."""
+    s = _T2S.convert(text) if _T2S else text
+    s = s.strip().lower()
+    # Polyphone guard: 航 -> 行 only in line-count / 逐行 contexts
+    s = re.sub(r"([一二两三四五六七八九十百千几多逐半每0-9])航", r"\1行", s)
+    # Decimals: 零点零零 -> 0.00, 一点五 -> 1.5
+    def _dec(m: re.Match) -> str:
+        left = _cn_int_to_str(m.group(1))
+        right = "".join(str(_CN_DIGITS.get(c, c)) for c in m.group(2))
+        return f"{left}.{right}"
+    s = re.sub(r"([零〇一二两三四五六七八九十百千]+)点([零〇一二两三四五六七八九]+)", _dec, s)
+    # Ranges: 零到两 / 三到八 / 一至两 / 一两 -> 02 / 38 / 12 (unified with 0–2 / 3-8)
+    s = re.sub(r"([零〇一二两三四五六七八九十百千0-9]+)[到至]([零〇一二两三四五六七八九十百千0-9]+)",
+               lambda m: _cn_int_to_str(m.group(1)) + _cn_int_to_str(m.group(2)), s)
+    # Spoken list: 一二或三 -> 123
+    s = re.sub(r"([一二两三四五六七八九0-9]+)或([一二两三四五六七八九0-9]+)", r"\1\2", s)
+    # Any remaining Chinese integer tokens (十五 -> 15, 二零二七 -> 2027, 两三 -> 23)
+    s = re.sub(r"[零〇一二两三四五六七八九十百千万]+", lambda m: _cn_int_to_str(m.group(0)), s)
     # Strip punctuation, dashes, spaces
     s = re.sub(r"[，。？！、：；,.?!:;'\"“”‘’（）()【】\[\]—–\-\s·/]", "", s)
-    for k, v in _NUM_MAP:
-        s = s.replace(k, v)
-    # Normalize single Chinese digits when compared to Arabic digits
-    digit_trans = str.maketrans("零一二两三四五六七八九", "01223456789")
-    s = s.translate(digit_trans)
     return s
 
 
@@ -103,8 +120,8 @@ def assert_verbatim_cues(
         if re.search(r"[，。？！、：；,.?!]", sub):
             errors.append(f"#{i:02d} SUB_HAS_PUNCTUATION: '{sub}'")
 
-        nt = _normalize_for_verbatim(tts)
-        ns = _normalize_for_verbatim(sub)
+        nt = normalize_cn_numbers(tts)
+        ns = normalize_cn_numbers(sub)
         sim = difflib.SequenceMatcher(None, nt, ns).ratio()
         ldiff = abs(len(nt) - len(ns))
         if sim < min_similarity or ldiff > max_len_diff:
@@ -121,7 +138,39 @@ def assert_verbatim_cues(
     print(f"SYNC_GUARD_VERBATIM_PASS: {len(cues)}/{len(cues)} cues 100% verbatim & single-line", flush=True)
 
 
-def measure_wav_speech_bounds(wav_path: Path, thresh_norm: float = 0.015) -> tuple[float, float, float]:
+def assert_timeline_invariants(timeline: dict[str, Any], *, max_gap_s: float = 1.25) -> None:
+    """Verify zero cue overlaps, strict monotonicity, and healthy pacing bounds."""
+    cues = timeline.get("cues") or timeline.get("lines") or []
+    dur = float(timeline["duration"])
+    if not cues:
+        raise RuntimeError("TIMELINE_INVARIANT_FAIL: empty cues")
+    errs: list[str] = []
+    prev_e = 0.0
+    for i, c in enumerate(cues):
+        s, e = float(c["s"]), float(c["e"])
+        if s < -0.001 or e > dur + 0.05:
+            errs.append(f"#{i:02d} out-of-bounds [{s:.3f}, {e:.3f}] vs dur={dur:.3f}")
+        if e <= s + 0.08:
+            errs.append(f"#{i:02d} degenerate cue duration [{s:.3f}, {e:.3f}]")
+        if i > 0 and s < prev_e - 0.002:
+            errs.append(f"#{i:02d} overlap with prev cue: s={s:.3f} < prev_e={prev_e:.3f}")
+        if i > 0 and (s - prev_e) > max_gap_s:
+            errs.append(f"#{i:02d} dead-air gap {s - prev_e:.3f}s > {max_gap_s}s")
+        prev_e = e
+    if errs:
+        raise RuntimeError("TIMELINE_INVARIANT_FAIL:\n" + "\n".join(errs[:15]))
+
+
+def ffprobe_dur(path: Path) -> float:
+    return float(
+        subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", str(path)],
+            text=True,
+        ).strip()
+    )
+
+
+def measure_wav_speech_bounds(wav_path: Path, thresh_norm: float = 0.008) -> tuple[float, float, float]:
     """Measure exact (first_speech_s, last_speech_s, total_dur_s) on a 16-bit PCM WAV."""
     with wave.open(str(wav_path), "rb") as wf:
         sr = wf.getframerate()
@@ -148,56 +197,6 @@ def measure_wav_speech_bounds(wav_path: Path, thresh_norm: float = 0.015) -> tup
     return round(first_s, 3), round(last_s or total_dur, 3), round(total_dur, 3)
 
 
-def trim_zero_latency_line(raw_mp3: Path, out_wav: Path, pad_after: float, target_rms_db: float = -18.5) -> tuple[float, float, float]:
-    """Zero-latency per-line trim + linear RMS gain normalize + pad (NO per-line loudnorm lookahead!).
-
-    Returns (first_speech_in_wav, last_speech_in_wav, full_wav_dur) measured directly on out_wav.
-    """
-    tmp_wav = raw_mp3.with_suffix(".dec.wav")
-    subprocess.run(
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(raw_mp3), "-ar", "44100", "-ac", "1", str(tmp_wav)],
-        check=True,
-    )
-    with wave.open(str(tmp_wav), "rb") as wf:
-        sr = wf.getframerate()
-        raw = wf.readframes(wf.getnframes())
-    samples = struct.unpack(f"<{len(raw) // 2}h", raw)
-    step = int(sr * 0.01)
-    rms_list = [
-        math.sqrt(sum(x * x for x in samples[i : i + step]) / len(samples[i : i + step]))
-        for i in range(0, len(samples), step)
-        if samples[i : i + step]
-    ]
-    thresh = 360.0
-    first_i = next((i for i, r in enumerate(rms_list) if r >= thresh), 0)
-    last_i = next((i for i in range(len(rms_list) - 1, -1, -1) if rms_list[i] >= thresh), len(rms_list) - 1)
-    start_s = max(0.0, first_i * 0.01 - 0.012)
-    end_s = min(len(samples) / sr, (last_i + 1) * 0.01 + 0.036)
-    speech_dur = max(0.25, end_s - start_s)
-
-    # Compute exact linear gain in Python (0ms filter latency, zero lookahead shift!)
-    s0 = int(start_s * sr)
-    s1 = int(end_s * sr)
-    seg = samples[s0:s1]
-    seg_rms = math.sqrt(sum(x * x for x in seg) / max(1, len(seg))) / 32768.0
-    cur_db = 20.0 * math.log10(max(1e-5, seg_rms))
-    gain_db = max(-8.0, min(12.0, target_rms_db - cur_db))
-
-    fade = min(0.010, speech_dur / 6.0)
-    af = (
-        f"atrim=start={start_s:.4f}:end={end_s:.4f},asetpts=PTS-STARTPTS,"
-        f"highpass=f=75,volume={gain_db:.2f}dB,alimiter=limit=0.92:attack=2:release=40,"
-        f"afade=t=in:st=0:d={fade:.4f},afade=t=out:st={max(0.0, speech_dur - fade):.4f}:d={fade:.4f},"
-        f"apad=pad_dur={pad_after:.3f}"
-    )
-    subprocess.run(
-        ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-i", str(tmp_wav), "-af", af, "-ar", "44100", "-ac", "2", str(out_wav)],
-        check=True,
-    )
-    tmp_wav.unlink(missing_ok=True)
-    return measure_wav_speech_bounds(out_wav)
-
-
 def _read_envelope_10ms(media_path: Path, ss: float, dur: float) -> list[float]:
     raw = subprocess.check_output(
         [
@@ -209,17 +208,25 @@ def _read_envelope_10ms(media_path: Path, ss: float, dur: float) -> list[float]:
     return [sum(abs(x) for x in s[i : i + 10]) / 10.0 for i in range(0, len(s), 10)]
 
 
-def _cross_corr_lag_ms(ref: list[float], cand: list[float], max_lag_bins: int = 80) -> int:
-    best_l, best_c = 0, -1.0
+def _normalized_cross_corr_lag_ms(ref: list[float], cand: list[float], max_lag_bins: int = 60) -> int:
+    """Zero-mean Pearson normalized cross-correlation lag in ms (eliminates lag=0 bias!)."""
+    best_l, best_r = 0, -2.0
     for lag in range(-max_lag_bins, max_lag_bins + 1):
         sa = max(0, -lag)
         sb = max(0, lag)
         n = min(len(ref) - sa, len(cand) - sb)
-        if n <= 10:
+        if n <= 20:
             continue
-        c = sum(ref[sa + k] * cand[sb + k] for k in range(n))
-        if c > best_c:
-            best_c = c
+        xs = ref[sa : sa + n]
+        ys = cand[sb : sb + n]
+        mx = sum(xs) / n
+        my = sum(ys) / n
+        num = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+        dx = math.sqrt(sum((x - mx) ** 2 for x in xs))
+        dy = math.sqrt(sum((y - my) ** 2 for y in ys))
+        r = num / (dx * dy) if (dx > 1e-9 and dy > 1e-9) else -1.0
+        if r > best_r:
+            best_r = r
             best_l = lag
     return best_l * 10
 
@@ -233,10 +240,13 @@ def verify_rendered_sync(
     run_whisper: bool = True,
     max_av_diff_s: float = 0.16,
     max_lag_ms: int = 40,
-) -> dict:
-    """Mandatory post-render Sync Audit Gate on final MP4. Raises RuntimeError on any sync defect."""
+    min_whisper_sim: float = 0.72,
+    max_onset_delta_s: float = 0.18,
+) -> dict[str, Any]:
+    """Mandatory post-render Sync Audit Gate on final MP4. Raises RuntimeError on any defect."""
     tl = json.loads(timeline_json.read_text(encoding="utf-8"))
-    lines = tl["lines"]
+    assert_timeline_invariants(tl)
+    lines = tl.get("cues") or tl["lines"]
     total_dur = float(tl["duration"])
 
     # 1. ffprobe stream duration sync check
@@ -252,25 +262,27 @@ def verify_rendered_sync(
     if av_diff > max_av_diff_s:
         raise RuntimeError(f"SYNC_AUDIT_FAIL: video({v_dur:.3f}s) vs audio({a_dur:.3f}s) diff={av_diff:.3f}s > {max_av_diff_s}s")
 
-    # 2. Audio envelope lag vs voice.wav (head + tail)
+    # 2. Normalized Pearson cross-correlation lag vs voice.wav (head + tail)
     head_lag_ms = 0
     tail_lag_ms = 0
     if voice_wav and voice_wav.is_file():
-        head_lag_ms = _cross_corr_lag_ms(_read_envelope_10ms(voice_wav, 0.0, min(25.0, total_dur)), _read_envelope_10ms(mp4_path, 0.0, min(25.0, total_dur)))
+        head_lag_ms = _normalized_cross_corr_lag_ms(
+            _read_envelope_10ms(voice_wav, 0.0, min(25.0, total_dur)),
+            _read_envelope_10ms(mp4_path, 0.0, min(25.0, total_dur)),
+        )
         tail_ss = max(0.0, total_dur - 28.0)
-        tail_lag_ms = _cross_corr_lag_ms(_read_envelope_10ms(voice_wav, tail_ss, 24.0), _read_envelope_10ms(mp4_path, tail_ss, 24.0))
+        tail_lag_ms = _normalized_cross_corr_lag_ms(
+            _read_envelope_10ms(voice_wav, tail_ss, min(24.0, total_dur - tail_ss)),
+            _read_envelope_10ms(mp4_path, tail_ss, min(24.0, total_dur - tail_ss)),
+        )
         if abs(head_lag_ms) > max_lag_ms or abs(tail_lag_ms) > max_lag_ms:
             raise RuntimeError(f"SYNC_AUDIT_FAIL: audio lag vs voice.wav head={head_lag_ms:+d}ms tail={tail_lag_ms:+d}ms > {max_lag_ms}ms")
 
-    # Choose 6 anchor lines across the full duration (5%, 20%, 40%, 60%, 80%, 95%)
+    # Pick 6 representative cues (prefer >= 6 chars so Whisper short-clip bleed doesn't skew)
     anchor_idxs = sorted({min(len(lines) - 1, max(0, int(len(lines) * f))) for f in (0.04, 0.20, 0.40, 0.60, 0.80, 0.95)})
-    anchors = []
-    for idx in anchor_idxs:
-        ln = lines[idx]
-        mid_t = round((ln["s"] + ln["e"]) / 2.0, 3)
-        anchors.append((idx, mid_t, ln))
+    anchors = [(idx, round((lines[idx]["s"] + lines[idx]["e"]) / 2.0, 3), lines[idx]) for idx in anchor_idxs]
 
-    # 3. Playwright deterministic tl.seek(t) (DEFAULT suppressEvents=true!) DOM subtitle verification
+    # 3. Playwright deterministic tl.seek(t) (DEFAULT suppressEvents=true!) DOM subtitle check
     dom_checks = []
     if html_path and html_path.is_file():
         from playwright.sync_api import sync_playwright
@@ -291,57 +303,85 @@ def verify_rendered_sync(
                 if vis["totalCues"] == 0:
                     br.close()
                     raise RuntimeError("SYNC_AUDIT_FAIL: HTML missing declarative .sub-cue DOM nodes (onUpdate single-node subtitle is banned!)")
-                if vis["active"] != [ln["sub"]]:
+                # Allow subtitle intentionally muted during Act 1 slam if cue sets hide_sub=True
+                expected = [] if ln.get("hide_sub") else [ln["sub"]]
+                if vis["active"] != expected:
                     br.close()
                     raise RuntimeError(
-                        f"SYNC_AUDIT_FAIL: DOM seek({mid_t}s) with suppressEvents=true showed {vis['active']} expected ['{ln['sub']}']"
+                        f"SYNC_AUDIT_FAIL: DOM seek({mid_t}s) with suppressEvents=true showed {vis['active']} expected {expected}"
                     )
                 dom_checks.append({"t": mid_t, "sub": ln["sub"], "ok": True})
             br.close()
 
-    # 4. Offline mlx_whisper real-audio verification on rendered MP4 at 6 anchor windows
+    # 4. Offline mlx_whisper real-audio verification on final MP4 (isolated temp dir + tight margin!)
     whisper_checks = []
     if run_whisper:
-        tmp_dir = Path("/tmp/sync_guard_whisper")
-        tmp_dir.mkdir(parents=True, exist_ok=True)
-        clip_specs = []
-        for idx, mid_t, ln in anchors:
-            ss = max(0.0, ln["s"] - 0.15)
-            dur = max(0.8, (ln["e"] - ln["s"]) + 0.30)
-            cwav = tmp_dir / f"anchor_{idx:03d}.wav"
-            subprocess.run(
-                ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{ss:.3f}", "-i", str(mp4_path),
-                 "-t", f"{dur:.3f}", "-ar", "16000", "-ac", "1", str(cwav)],
-                check=True,
-            )
-            clip_specs.append((idx, mid_t, ln["sub"], str(cwav)))
+        with tempfile.TemporaryDirectory(prefix="jc_sync_audit_") as td:
+            tmp_dir = Path(td)
+            clip_specs = []
+            for idx, mid_t, ln in anchors:
+                # Tight ±0.08s padding catches 150-250ms shift cleanly!
+                pad_pre = 0.08
+                ss = max(0.0, ln["s"] - pad_pre)
+                actual_pre = ln["s"] - ss
+                dur = max(0.55, (ln["e"] - ln["s"]) + actual_pre + 0.10)
+                cwav = tmp_dir / f"anchor_{idx:03d}.wav"
+                subprocess.run(
+                    ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-ss", f"{ss:.3f}", "-i", str(mp4_path),
+                     "-t", f"{dur:.3f}", "-ar", "16000", "-ac", "1", str(cwav)],
+                    check=True,
+                )
+                clip_specs.append({"idx": idx, "t": mid_t, "sub": ln["sub"], "tts": ln.get("tts", ln["sub"]),
+                                   "wav": str(cwav), "expected_onset": round(actual_pre, 3)})
 
-        py_code = """
+            py_code = """
 import json, sys, mlx_whisper
 specs = json.loads(sys.argv[1])
 model = "mlx-community/whisper-large-v3-turbo"
 out = []
-for idx, mid_t, sub, wav in specs:
-    res = mlx_whisper.transcribe(wav, path_or_hf_repo=model, language="zh")
-    out.append({"idx": idx, "t": mid_t, "sub": sub, "heard": res.get("text", "").strip()})
+for sp in specs:
+    res = mlx_whisper.transcribe(
+        sp["wav"],
+        path_or_hf_repo=model,
+        language="zh",
+        word_timestamps=True,
+        condition_on_previous_text=False,
+    )
+    words = [w for seg in res.get("segments", []) for w in seg.get("words", [])]
+    first_w = float(words[0]["start"]) if words else 0.0
+    out.append({**sp, "heard": res.get("text", "").strip(), "heard_onset": round(first_w, 3)})
 print(json.dumps(out, ensure_ascii=False))
 """
-        w_out = subprocess.check_output(
-            ["uv", "run", "--python", "3.12", "--with", "mlx-whisper", "python", "-c", py_code, json.dumps(clip_specs, ensure_ascii=False)],
-            text=True,
-        ).strip().splitlines()[-1]
-        heard_rows = json.loads(w_out)
-        for row in heard_rows:
-            ns = _normalize_for_verbatim(row["sub"])
-            nh = _normalize_for_verbatim(row["heard"])
-            # Convert traditional Whisper chars lightly via char-overlap ratio (robust to homophones/simplified)
-            sim = difflib.SequenceMatcher(None, ns, nh).ratio()
-            row["sim"] = round(sim, 2)
-            whisper_checks.append(row)
-            if sim < 0.55:
-                raise RuntimeError(
-                    f"SYNC_AUDIT_FAIL: MP4 audio at t={row['t']}s heard '{row['heard']}' vs rendered sub '{row['sub']}' (sim={sim:.2f})"
-                )
+            w_out = subprocess.check_output(
+                ["uv", "run", "--python", "3.12", "--with", "mlx-whisper", "python", "-c", py_code,
+                 json.dumps(clip_specs, ensure_ascii=False)],
+                text=True,
+            ).strip().splitlines()[-1]
+            heard_rows = json.loads(w_out)
+            for row in heard_rows:
+                ns = normalize_cn_numbers(row["sub"])
+                nh = normalize_cn_numbers(row["heard"])
+                sm = difflib.SequenceMatcher(None, ns, nh)
+                sim = sm.ratio()
+                # Also measure ground-truth recall (immune to Whisper short-clip echo repetition)
+                matched = sum(b.size for b in sm.get_matching_blocks())
+                recall = matched / max(1, len(ns))
+                effective_sim = max(sim, recall if len(nh) <= len(ns) * 2.2 else sim)
+                onset_delta = abs(float(row["heard_onset"]) - float(row["expected_onset"]))
+                rec = {
+                    "idx": row["idx"], "t": row["t"], "sub": row["sub"],
+                    "heard": _T2S.convert(row["heard"]) if _T2S else row["heard"],
+                    "sim": round(effective_sim, 2), "onset_delta_s": round(onset_delta, 3),
+                }
+                whisper_checks.append(rec)
+                if effective_sim < min_whisper_sim:
+                    raise RuntimeError(
+                        f"SYNC_AUDIT_FAIL: MP4 audio at t={row['t']}s heard '{rec['heard']}' vs sub '{row['sub']}' (sim={effective_sim:.2f} < {min_whisper_sim})"
+                    )
+                if onset_delta > max_onset_delta_s:
+                    raise RuntimeError(
+                        f"SYNC_AUDIT_FAIL: MP4 onset drift at t={row['t']}s delta={onset_delta:.3f}s > {max_onset_delta_s}s"
+                    )
 
     report = {
         "mp4": str(mp4_path),

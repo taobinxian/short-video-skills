@@ -58,7 +58,11 @@
 3. **零 CSS `transform` 与 GSAP 冲突**：凡被 GSAP 动画驱动的元素，**CSS 中严禁写初始 `transform:`**，统一在 `<script>` 开头用 `gsap.set(...)` 初始化；视频在卡片内居中用 Flex（`display:flex; align-items:center; justify-content:center;` + `flex-shrink:0`）替代 `translate(-50%,-50%)`。
 4. **纯 GPU `x/y` 动画，禁动画 `left/top`**：人像画框从全屏切换到右侧/左侧竖屏卡片时，CSS 固定 `left:0; top:0;`，GSAP 只动画 `x / y / width / height / borderRadius`，消除 `gsap_non_transform_motion` 报错与像素抖动。
 5. **严禁对 1080p `<video>` 上方叠加 `backdrop-filter: blur()`**：实测大面积实时高斯模糊会迫使 Chromium 退化软渲，2 分钟 3768 帧可慢到 20 分钟并撞上 IM 无头单轮超时；统一改用高对比不透明半透底色 `rgba(17, 21, 29, 0.93)` + 细微边框。
-6. **强制 6 核渲染 + 硬件编码封装 + 程序化零抽帧体检**：
+6. **字幕零错位硬规（禁用 `onUpdate` 单节点 + `sync_guard.py` 双门禁）**：
+   - **严禁使用 `tl.eventCallback('onUpdate', ...)` 动态改写单个 `#sub-text.textContent`**（GSAP 3 `tl.seek(t)` 默认静默不触发 `onUpdate`）；所有字幕必须渲染为独立 `.sub-cue` DOM 节点，用纯声明式 `tl.set('#sub-i', { opacity: 1 }, s)` / `tl.set('#sub-i', { opacity: 0 }, e)` 驱动；
+   - 单句 WAV 严控 `≤ 16` 字并过 `sync_guard.assert_verbatim_cues()`（100% 逐字一致，严禁把 25 字长句缩成 14 字意译摘要，严禁开场砸字提前剧透下一句）；单句预处理用 `sync_guard.trim_zero_latency_line()`（禁逐句 `loudnorm` 避免 10–160ms 延迟）；
+   - 渲染完最终 MP4 后必跑 `sync_guard.verify_rendered_sync()`（校验音画时长差、头尾包络零漂移、Playwright `tl.seek(t)` 6 锚点 DOM 显隐 + `mlx_whisper` 回听实音 6 锚点全通过）才允许交付。
+7. **强制 6 核渲染 + 硬件编码封装 + 程序化零抽帧体检**：
    - 渲染前跑 `hyperframes lint --json`（必须 `errorCount == 0`），首次新建模板可顺跑 `hyperframes check --json` 验证 `layout / contrast / runtime` 全 0 错，**不再跑耗时的多轮人工抽帧看图循环**；
    - 渲染命令固定加 **`--workers 6 -q standard`**（实测命中帧缓存后约 10 分钟内渲完 2 分钟 1080p 30fps，比默认 2 核快 2–3 倍）；
    - 最终 Step 4 叠加 ProRes 4444 前景 + 混音（`-16 LUFS`，BGM 音量 `0.09` + 踩词 SFX）+ 输出高清母片与 ≤15 MB 飞书版，视频编码**统一使用 Apple Silicon 硬件编码器 `-c:v h264_videotoolbox`**（母片 `-b:v 5000k`，飞书 720p 版 `-b:v 820k -maxrate 900k`），杜绝软件 `libx264` 拖垮收尾时间！

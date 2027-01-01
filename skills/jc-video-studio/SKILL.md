@@ -91,8 +91,13 @@ python3 scripts/omnihuman_cli.py --image-url https://media.example.com/avatar.pn
 4. **去念稿聊天体脚本 + 配音稿/字幕严格双轨分离 + 编程多音字防呆**：
    - **彻底去书面念稿味**：严禁「第一/第二/第三」书面排比 PPT 句式；口播统一写成像工位上跟同事聊天（自问自答、停顿反问、自然反应词「结果呢 / 你猜怎么着 / 这就跟…一样」）。
    - **默认首选配音引擎（盲测优胜）**：优先使用 HeyGen 真视频数字人自带克隆音走 **`--engine elevenlabs --language zh --speed 1.15`**（收尾 `1.12`），最自然、零播音腔且仅约 `1–2 积分/分钟`；豆包 2.0 `seed-icl-2.0`（`speech_rate=18`）作零积分备用。
-   - **多音字防呆与双轨分离**：音频配音稿必须规避中文编程多音字与符号误读（如 **`一行` → 写 `一航`** 防读成 `yī xíng`、`几行` → `几航`、`0.00` → `零点零零`、`1.5` → `一点五`）；屏幕展示字幕必须精校为标准符号与字词（`一行`、`0.00`、`1.5`、`AGENTS.md`），严禁拿 TTS 读音稿直接上屏。
-   - 用本机离线 `mlx_whisper` 对齐毫秒起止；字幕严守 **单行 4–14 字、彻底去标点、中英文加空格、高对比暗胶囊纯白字（可选单处关键词高亮）**。
+   - **多音字防呆与「一字不差单句锁轴」五条硬铁律（2027-01-01 强制生效，根治音画/字幕错位）**：
+     1. **单句短切（≤16 字一音频）**：严禁把 22–30 字的双子句长句塞进单条 WAV 再靠意译截断凑字幕；凡超 16 个可见字的长句，**必须拆成两条独立语音 + 两条独立字幕**。
+     2. **100% 逐字一致双轨锁定（禁意译/删词/跨句剧透）**：`(tts, sub)` 双轨分离**只允许纯发音/数字符号等价映射**（如 `五航→5 行`、`逐航→逐行`、`零到两→0–2`、`二零二七→2027`、`重型平台→重平台`），**严禁把语音没念的词写进字幕**（如嘴里念「微型规格 / 投入产出比 / 常驻规则」而字幕私自改成「Spec / ROI / Rules」），更严禁删掉后半句或提前剧透下一句的词；开场砸字/大字动效也必须严绑当前正在发声的同一句，**禁止第 0 秒砸出第 2 句的台词**。构建前必须调用 `scripts/sync_guard.py` 的 `assert_verbatim_cues()`，任意一句偏差即阻断合成。
+     3. **零延迟单句增益 + 滤波后实测起止秒数**：单句音频预处理严禁逐句跑带前瞻延迟的 `loudnorm`（会引入 10–160ms 随机起音漂移）；统一用 `sync_guard.trim_zero_latency_line()`（纯线性 RMS 增益 + `alimiter`，0 样本延迟）并在**滤波后的成品 WAV** 上实测真实起音/收尾秒数，只在最终混音阶段做一次全片 `-16 LUFS` 归一化。
+     4. **禁用 GSAP `onUpdate` 改字幕，强制每句独立声明式 DOM**：GSAP 3 `tl.seek(t)` 默认 `suppressEvents=true` 会静默吞掉 `onUpdate` 回调！严禁靠 `onUpdate` 修改单个 `#sub-text.textContent`；每条字幕必须渲染为独立 `<div class="sub-cue" id="sub-i">`，用纯声明式 `tl.set('#sub-i', { opacity: 1 }, s)` / `tl.set('#sub-i', { opacity: 0 }, e)` 驱动，保证任意 `seek(t)` 100% 确定性锁帧。
+     5. **成片交付前必过「音画同步验尸门禁（Sync Audit Gate）」**：每次出片后必须对最终 MP4 运行 `python3 ~/.agents/skills/jc-video-studio/scripts/sync_guard.py <mp4> <timeline.json> <voice.wav> <index.html>`，自动核验四项全绿：① `|video_dur - audio_dur| ≤ 0.16s`；② 头尾音频包络相对 `voice.wav` 漂移 `≤ 40ms`；③ Playwright 默认 `tl.seek(t)`（`suppressEvents=true`）6 锚点 DOM 显隐 100% 命中；④ 离线 `mlx_whisper` 回听最终 MP4 实音 6 锚点与屏幕字幕一致——**任一项失败一律禁止交付**。
+   - 字幕严守 **单行 ≤16 字、彻底去标点、中英文加空格**（网课/精讲用高对比暗胶囊白字，美漫映画风用纯白粗体+纯黑厚描边无底字幕）。
 5. **精简高效出片闭环（代码前置防撞，免强制多轮抽帧）**：
    - **① 脚本两轮门禁**：先过 `eval-prompt-loop` 精简 2 轮 Rubric 打分（全部维度 ≥ 4/5），压缩在 1.5–3 分钟。
    - **② 锁音定轴**：合成豆包 2.0 配音 + 离线 `mlx_whisper` 生成字级 `timeline.json`。
@@ -108,10 +113,20 @@ python3 scripts/omnihuman_cli.py --image-url https://media.example.com/avatar.pn
 3. **本地 CoreML 局部抠像路线**：本机 FFmpeg **无 `libvpx-vp9`**，`hyperframes remove-background` **严禁输出 `.webm`**，一律只对 2–3 处 2 秒「背后大字」短片输出无损透明 **ProRes 4444 `.mov`**（走 M4 CoreML），并在最终 FFmpeg 阶段按 `crop=1920:920:0:0`（避开底部字幕安全区）直接叠加。
 4. **方案 A（全 30fps HyperFrames + GSAP）零报错与硬件封装硬规**：
    - 经 4 套渲染架构对比定型为 **方案 A（全 30fps HyperFrames + 离线 `templates/gsap.min.js`，拒绝牺牲动效丝滑度的低帧稀疏采样或硬切 PNG）**，`hyperframes.json` 置 `autoProxy: false`；
-   - `<video class="clip" data-start=...>` **严禁嵌套在带 `data-start` 的外层容器内**；
+   - `<video class="clip" data-start=...>` 与 `<audio id="..." class="clip" data-start=...>` **必须带唯一 `id` 且严禁嵌套在带 `data-start` 的外层容器内**（漏写 `id` 会导致渲染静音）；
    - 被 GSAP 驱动的元素 **CSS 禁写初始 `transform:`**（统一用 `gsap.set(...)` 初始化，视频居中用 Flex），位移只用 GPU `x/y` 禁动画 `left/top`；
    - **严禁在 1080p `<video>` 上叠 `backdrop-filter: blur()`**（防 Chromium 退化软渲导致超时），改用 `rgba(17,21,29,0.93)` 高对比实底卡；
-   - 渲染前跑 `hyperframes lint --json` 确认为 `0 error`，渲染固定开 **`--workers 8 -q standard`**（Apple M4 10 核命中帧缓存约 10–13 分钟），最终封装与飞书压缩统一使用 Apple Silicon 硬件编码 **`-c:v h264_videotoolbox`**；工程拆为 4 个幂等脚本确保任意节点中断均可秒级断点续跑，**严禁在 IM 无头模式下把 CoreML 抠像（~7 min）或 HeyGen 云端等待与全片 HyperFrames 渲染串在同一轮**（防撞 20 分钟桥接硬超时）。
+   - 渲染前跑 `hyperframes lint --json` 确认为 `0 error`，渲染固定开 **`--workers 2`（本机工作台防过载默认）或 `--workers 6 -q standard`**，最终封装与飞书压缩统一使用硬件或高效编码；工程拆为幂等脚本确保任意节点中断均可秒级断点续跑，**严禁在 IM 无头模式下把 CoreML 抠像（~7 min）或 HeyGen 云端等待与全片 HyperFrames 渲染串在同一轮**（防撞 20 分钟桥接硬超时）。
+
+## 2.8 5–10 分钟中视频（~600s）分段制片与飞书极限交付规范（2026-12-18 实测定型）
+
+当制作 **5–10 分钟中视频（300–620s）** 时，严禁把 18,000+ 帧塞进单个巨型 HyperFrames 工程一次性裸渲，必须遵循以下 5 条分段铁律：
+
+1. **按章节拆分独立工程（`seg_01/` .. `seg_08/`）**：每章控在 **65–80 秒**（约 2,100 帧），每章独立含 `index.html`、`gsap.min.js`、`hyperframes.json` 与混好 BGM/音效的 `narration.wav`，渲染前逐章跑通 `hyperframes lint --json`（`0 error`）。
+2. **豆包 2.0 长稿分句并发合成**：10 分钟约 2,400–2,900 字，拆成 **18–24 段短句（每段 100–150 字）** 并行调用（4 并发约 35 秒全部合成完毕），深度讲解语速设为 `speech_rate=5~6`（稳健不赶场），规避长文本截断并锁死段级字幕零漂移。
+3. **章节断点续渲 + 无损流拼接**：单章 `--workers 2 -q standard` 实测约 **35–42 秒**，已出片章节自动缓存跳过；全章跑完用 `ffmpeg -f concat -safe 0 -i segments.txt -c copy -movflags +faststart` 0.2 秒无损拼成 1080p 30fps 母片。
+4. **10 分钟飞书 ≤15 MB 速览版码率公式**：按总时长动态反算码率（10 分钟 600s 预算约 `~175 kbps` 总码率：`1280×720 @ 24fps`，`-b:v 125k -maxrate 160k -bufsize 320k` + `-ac 1 -b:a 48k` AAC），实测清晰可读且稳控在 **12–14 MB** 一次传通，高清母片留本地工作台播放与平台上传。
+5. **封面对称安全边距铁律**：使用 Playwright 渲染横竖双封面时，严禁把 `padding` 同时写在 `html, body` 上（会导致画布右移裁边），统一 `html` 零边距、`body` 对称边距，且主标题用 `white-space: nowrap` 显式分行杜绝中英混排断词。
 
 ## 3. 准备项目配置
 

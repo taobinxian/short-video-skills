@@ -311,6 +311,15 @@ def detect_subtitle_filter():
     return next((name for name in ("ass", "subtitles") if name in names), None)
 
 
+def detect_filter_complex_file_option():
+    version = re.match(r"ffmpeg version n?(\d+)\b", run_media(["ffmpeg", "-version"]))
+    if version and int(version[1]) <= 6:
+        listing = run_media(["ffmpeg", "-hide_banner", "-h", "full"])
+        if re.search(r"^\s*-filter_complex_script\b", listing, re.MULTILINE):
+            return "-filter_complex_script"
+    return "-/filter_complex"
+
+
 def render_edit(input_path, output, edl, ass, audio, zoom, *, loudnorm=True,
                 subtitle_filter="auto", restrict_input=False) -> bool:
     """Render the edit and report whether ASS events were burned into the video."""
@@ -383,7 +392,8 @@ def render_edit(input_path, output, edl, ass, audio, zoom, *, loudnorm=True,
         graph.append(f"[{base}]{burn}format=yuv420p[vout]")
         (work / "subtitles.ass").write_text(ass, encoding="utf-8")
         (work / "filters.txt").write_text(";\n".join(graph), encoding="utf-8")
-        command += ["-filter_complex_threads", "2", "-filter_complex_script", "filters.txt", "-map", "[vout]"]
+        command += ["-filter_complex_threads", "2", detect_filter_complex_file_option(), "filters.txt",
+                    "-map", "[vout]"]
         if audio:
             command += ["-map", "[aout]" if loudnorm else "[audio]", "-c:a", "aac"]
         command += ["-t", str(duration), "-c:v", "libx264", "-preset", "veryfast", "-threads", "4",

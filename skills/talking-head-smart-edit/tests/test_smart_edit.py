@@ -81,6 +81,20 @@ class SmartEditTests(unittest.TestCase):
             with self.subTest(expected=expected), patch.object(smart.editor, "run_media", return_value=listing):
                 self.assertEqual(smart.editor.detect_subtitle_filter(), expected)
 
+    def test_filter_complex_file_option_falls_back_only_on_legacy_ffmpeg(self):
+        legacy_help = "-filter_complex_script filename  read complex filtergraph from file"
+        for version, listing, expected in (
+            ("9.1", "-filter_complex <graph_description>", "-/filter_complex"),
+            ("8.0", legacy_help, "-/filter_complex"),
+            ("7.1", legacy_help, "-/filter_complex"),
+            ("6.1", legacy_help, "-filter_complex_script"),
+            ("6.1", "-filter_complex graph_description", "-/filter_complex"),
+        ):
+            with self.subTest(version=version, listing=listing), patch.object(
+                smart.editor, "run_media", side_effect=[f"ffmpeg version {version}", listing]
+            ):
+                self.assertEqual(smart.editor.detect_filter_complex_file_option(), expected)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg and ffprobe required")
 class FFmpegIntegrationTests(unittest.TestCase):

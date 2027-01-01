@@ -428,27 +428,38 @@ def align_cues_in_beat(
             t_start = gt_times[last_a][1] or first_speech
             _fill_range(last_a + 1, n_gt, t_start, max(t_start + 0.05, last_speech))
 
-    # 5. Assemble cue boundaries & snap internal boundaries to acoustic RMS valleys (±80ms)
+    # 5. Assemble cue boundaries: snap split points to valley AND trim internal breath silence!
     raw_bounds: list[tuple[float, float]] = []
     for ci, (u0, u1) in enumerate(cue_spans):
         cs = gt_times[u0][0] if u0 < u1 else first_speech
         ce = gt_times[u1 - 1][1] if u0 < u1 else last_speech
         raw_bounds.append((cs or first_speech, ce or last_speech))
 
-    # Lock first cue start to actual first_speech (-0.015s) and last cue end to actual last_speech (+0.035s)
-    aligned: list[dict[str, Any]] = []
-    boundaries: list[float] = [max(0.0, first_speech - 0.015)]
+    # First find monotonic split boundaries snapped to quiet RMS valleys
+    splits: list[float] = [max(0.0, first_speech - 0.015)]
     for ci in range(len(cues) - 1):
+        # Prefer actual gap center between raw_bounds[ci][1] and raw_bounds[ci+1][0]
         mid = 0.5 * (raw_bounds[ci][1] + raw_bounds[ci + 1][0])
-        snapped = _snap_to_valley(mid, env, hop_s, window_s=0.085)
-        # Ensure strict monotonic progress (>= 0.20s per cue)
-        snapped = max(boundaries[-1] + 0.20, min(last_speech - 0.20 * (len(cues) - 1 - ci), snapped))
-        boundaries.append(snapped)
-    boundaries.append(last_speech + 0.035)
+        snapped = _snap_to_valley(mid, env, hop_s, window_s=0.14)
+        snapped = max(splits[-1] + 0.20, min(last_speech - 0.20 * (len(cues) - 1 - ci), snapped))
+        splits.append(snapped)
+    splits.append(last_speech + 0.035)
 
+    # Trim dead breath-pause silence on BOTH edges of every cue using the clean beat RMS envelope
+    # so cue.s locks onto the exact millisecond speech actually starts (0ms early-start drift!)
+    speech_thresh = 0.012
+    aligned: list[dict[str, Any]] = []
     for ci, c in enumerate(cues):
-        s_rel = round(boundaries[ci], 3)
-        e_rel = round(max(s_rel + 0.15, boundaries[ci + 1] - (0.01 if ci < len(cues) - 1 else 0.0)), 3)
+        lo_t, hi_t = splits[ci], splits[ci + 1]
+        lo_i = max(0, int(lo_t / hop_s))
+        hi_i = min(len(env) - 1, int(hi_t / hop_s))
+        first_act = next((k for k in range(lo_i, hi_i + 1) if env[k] >= speech_thresh), lo_i)
+        last_act = next((k for k in range(hi_i, lo_i - 1, -1) if env[k] >= speech_thresh), hi_i)
+        s_rel = round(max(lo_t, first_act * hop_s - 0.015), 3)
+        e_rel = round(min(hi_t - (0.01 if ci < len(cues) - 1 else 0.0), (last_act + 1) * hop_s + 0.035), 3)
+        if e_rel <= s_rel + 0.14:
+            s_rel = round(lo_t, 3)
+            e_rel = round(max(s_rel + 0.15, hi_t - (0.01 if ci < len(cues) - 1 else 0.0)), 3)
         u0, u1 = cue_spans[ci]
         words = [
             {"w": gt_units[k]["char"], "s": round(gt_times[k][0] or s_rel, 3), "e": round(gt_times[k][1] or e_rel, 3)}

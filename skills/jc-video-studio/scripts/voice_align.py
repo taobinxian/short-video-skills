@@ -577,14 +577,31 @@ def align_cues_in_beat(
 
     # 4. Monotonic syllable-weighted interpolation for any unanchored units
     anchored = [idx for idx, (s, e) in enumerate(gt_times) if s is not None and e is not None]
-    # Remove any non-monotonic anchor glitches
+    # Remove any non-monotonic or physically impossible anchor glitches
+    # (e.g., when Whisper skips a 3-6 char phrase and glues its audio onto the next char,
+    # leaving <60ms/char of actual active speech for the skipped phrase).
+    def _active_speech_s(t0: float, t1: float) -> float:
+        if not env or t1 <= t0:
+            return 0.0
+        i0 = max(0, int(t0 / hop_s))
+        i1 = min(len(env) - 1, int(t1 / hop_s))
+        return sum(1 for k in range(i0, i1 + 1) if env[k] >= 0.015) * hop_s
+
     clean_anchors: list[int] = []
+    last_idx = -1
     last_t = first_speech - 0.05
     for idx in anchored:
         s, e = gt_times[idx]
         assert s is not None and e is not None
-        if s >= last_t - 0.02 and e >= s and e <= last_speech + 0.10:
+        gap_chars = (idx - last_idx - 1) if last_idx >= 0 else idx
+        prev_t = last_t if last_idx >= 0 else first_speech
+        impossible_skip = (
+            gap_chars >= 3
+            and _active_speech_s(max(0.0, prev_t), s) < 0.055 * gap_chars
+        )
+        if (not impossible_skip) and s >= last_t - 0.02 and e >= s and e <= last_speech + 0.10:
             clean_anchors.append(idx)
+            last_idx = idx
             last_t = e
         else:
             gt_times[idx] = (None, None)

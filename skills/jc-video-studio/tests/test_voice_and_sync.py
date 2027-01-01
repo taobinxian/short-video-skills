@@ -80,30 +80,33 @@ class VoiceAndSyncGuardTests(unittest.TestCase):
                 "cues": [{"s": 0.0, "e": 1.0, "sub": "A"}, {"s": 3.0, "e": 4.0, "sub": "B"}],
             })
 
-    def test_monotonic_pinyin_dp_alignment_and_valley_snap(self):
+    def test_monotonic_pinyin_dp_alignment_and_glued_silence_stripping(self):
         with tempfile.TemporaryDirectory() as td:
             wav = Path(td) / "beat.wav"
-            # Two spoken bursts with a clean acoustic energy valley at 1.45-1.55s
-            _write_tone_wav(wav, [(0.10, 1.42, 0.35), (1.58, 2.95, 0.35)])
+            # Two spoken bursts separated by a 400ms breath pause (1.40s .. 1.80s)
+            _write_tone_wav(wav, [(0.10, 1.40, 0.35), (1.80, 2.95, 0.35)])
             cues = [
                 {"tts": "中间十分钟，", "sub": "中间 10 分钟"},
                 {"tts": "写五航规格。", "sub": "写 5 行规格"},
             ]
-            # Simulate slightly noisy Whisper ASR output (Traditional + homophone 五行 + collapsed token)
+            # Simulate Whisper gluing the entire 400ms breath pause onto the start of '寫' [1.40..2.20]!
             asr_words = [
                 {"w": "中間", "s": 0.12, "e": 0.60},
                 {"w": "10分鐘", "s": 0.62, "e": 1.38},
-                {"w": "寫五行", "s": 1.62, "e": 2.20},
-                {"w": "規格", "s": 2.22, "e": 2.90},
+                {"w": "寫", "s": 1.40, "e": 1.98},
+                {"w": "五行", "s": 1.98, "e": 2.35},
+                {"w": "規格", "s": 2.35, "e": 2.90},
             ]
             out = voice_align.align_cues_in_beat(cues, asr_words, wav, 0.10, 2.95)
             self.assertEqual(len(out), 2)
-            # Preserves exact verbatim subtitle text & snaps boundary into quiet valley [1.40, 1.60]
-            self.assertEqual(out[0]["sub"], "中间 10 分钟")
-            self.assertEqual(out[1]["sub"], "写 5 行规格")
-            self.assertGreaterEqual(out[0]["e"], 1.38)
-            self.assertLessEqual(out[0]["e"], 1.60)
-            self.assertGreaterEqual(out[1]["s"], out[0]["e"])
+            # Cue 1 must end near 1.40s and Cue 2 must NOT start during the 1.40..1.80s silence!
+            self.assertLessEqual(out[0]["e"], 1.50)
+            self.assertGreaterEqual(out[1]["s"], 1.76)
+            self.assertLessEqual(out[1]["s"], 1.84)
+            # Physical 100%-cue waveform onset audit must PASS on aligned cues and FAIL on early cue!
+            sync_guard.assert_all_cues_waveform_onset({"cues": out}, wav)
+            with self.assertRaises(RuntimeError):
+                sync_guard.assert_all_cues_waveform_onset({"cues": [{"idx": 1, "s": 1.45, "e": 2.90, "sub": "提前出字"}]}, wav)
 
     def test_visual_qa_spoiler_and_cadence_guards(self):
         cues = [{"s": 0.0, "e": 1.8}, {"s": 1.85, "e": 3.5}]

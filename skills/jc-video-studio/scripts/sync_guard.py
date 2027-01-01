@@ -231,6 +231,38 @@ def _normalized_cross_corr_lag_ms(ref: list[float], cand: list[float], max_lag_b
     return best_l * 10
 
 
+def assert_all_cues_waveform_onset(
+    timeline: dict[str, Any],
+    voice_wav: Path,
+    *,
+    max_lead_silence_s: float = 0.09,
+) -> None:
+    """Physical 100%-cue audit on clean voice.wav: blocks ANY cue appearing >90ms before real speech!"""
+    with wave.open(str(voice_wav), "rb") as wf:
+        sr = wf.getframerate()
+        nch = wf.getnchannels()
+        nf = wf.getnframes()
+        raw = wf.readframes(nf)
+    samples = struct.unpack(f"<{nf * nch}h", raw)
+    hop = int(sr * 0.01) * nch
+    env = [
+        math.sqrt(sum(x * x for x in samples[k : k + hop]) / len(samples[k : k + hop])) / 32768.0
+        for k in range(0, len(samples), hop)
+        if samples[k : k + hop]
+    ]
+    cues = timeline.get("cues") or timeline.get("lines") or []
+    errs: list[str] = []
+    for c in cues:
+        i0 = max(0, int(float(c["s"]) * 100))
+        i1 = min(len(env) - 1, int(float(c["e"]) * 100))
+        first_sp = next((k for k in range(i0, i1 + 1) if env[k] >= 0.014), i1)
+        lead_sil = (first_sp - i0) * 0.01
+        if lead_sil > max_lead_silence_s:
+            errs.append(f"#{c.get('idx', '?')} s={c['s']:.3f}s lead_silence={lead_sil:.2f}s > {max_lead_silence_s:.2f}s | '{c['sub']}'")
+    if errs:
+        raise RuntimeError(f"SYNC_AUDIT_FAIL: EARLY_SUBTITLE ({len(errs)}/{len(cues)} cues start during silence!):\n" + "\n".join(errs[:15]))
+
+
 def verify_rendered_sync(
     mp4_path: Path,
     timeline_json: Path,
@@ -246,6 +278,8 @@ def verify_rendered_sync(
     """Mandatory post-render Sync Audit Gate on final MP4. Raises RuntimeError on any defect."""
     tl = json.loads(timeline_json.read_text(encoding="utf-8"))
     assert_timeline_invariants(tl)
+    if voice_wav and voice_wav.is_file():
+        assert_all_cues_waveform_onset(tl, voice_wav)
     lines = tl.get("cues") or tl["lines"]
     total_dur = float(tl["duration"])
 

@@ -296,6 +296,38 @@ print(json.dumps(all_words, ensure_ascii=False))
     return json.loads(out)
 
 
+def _deglue_word_start(ws: float, we: float, env: list[float], hop_s: float) -> float:
+    """Strip Whisper's systematically glued leading breath silence from a word's start timestamp.
+
+    Whisper word_timestamps frequently attaches the entire preceding pause onto the next word's `start`
+    (e.g. reporting [58.66..59.16] when 58.66..59.04 is silence and the syllable is at 59.05..59.16).
+    Walking backwards from `we` over active speech recovers the exact physical syllable onset.
+    """
+    if not env or we <= ws + 0.16:
+        return ws
+    i_s = max(0, int(ws / hop_s))
+    i_e = min(len(env) - 1, int(we / hop_s))
+    # Find the rightmost silence run (>= 40ms of <0.012 RMS) strictly before the final speech burst
+    # First walk back from i_e to find the active tail of this word
+    active_end = next((k for k in range(i_e, i_s - 1, -1) if env[k] >= 0.015), i_e)
+    # Now scan backward from active_end looking for >= 4 consecutive quiet bins (<0.012)
+    k = active_end
+    while k >= i_s:
+        if env[k] < 0.012:
+            q_end = k
+            while k >= i_s and env[k] < 0.012:
+                k -= 1
+            q_len = q_end - k
+            if q_len >= 4:  # >= 40ms real breath pause glued onto word start!
+                true_start_i = min(active_end, q_end + 1)
+                return round(true_start_i * hop_s, 3)
+        else:
+            k -= 1
+    # Also strip pure leading silence right at i_s
+    first_act = next((m for m in range(i_s, active_end + 1) if env[m] >= 0.015), i_s)
+    return round(first_act * hop_s, 3)
+
+
 def align_cues_in_beat(
     cues: Sequence[dict[str, Any]],
     asr_words: Sequence[dict[str, Any]],
@@ -303,9 +335,10 @@ def align_cues_in_beat(
     first_speech: float,
     last_speech: float,
 ) -> list[dict[str, Any]]:
-    """Align pre-declared semantic cues to a natural beat WAV via Monotonic Pinyin DP + VAD snapping.
+    """Align pre-declared semantic cues to a natural beat WAV via De-Glued Pinyin DP + Physical RMS Onset.
 
-    NEVER alters subtitle text or cuts mid-phrase. Always returns monotonic, zero-overlap [s, e].
+    NEVER alters subtitle text or cuts mid-phrase. Strips Whisper's glued leading pauses before DP
+    and locks every cue's [s, e] onto the exact physical speech onset/offset (zero early subtitles!).
     """
     env, hop_s = _wav_rms_envelope(beat_wav, hop_ms=10)
 
@@ -323,16 +356,16 @@ def align_cues_in_beat(
     if n_gt == 0:
         return []
 
-    # 2. Expand ASR words into phonetic units with outlier-checked linear per-unit timestamps
+    # 2. Expand ASR words into phonetic units AFTER stripping glued leading silence from each word!
     asr_units: list[dict[str, Any]] = []
     for w in asr_words:
         toks = _tokenize_phonetic(w["w"])
         if not toks:
             continue
-        ws, we = float(w["s"]), float(w["e"])
-        # Clamp to speech region & reject degenerate collapsed spans (<40ms or >450ms/unit)
-        dur = we - ws
-        valid = (dur >= 0.035 * len(toks)) and (dur <= 0.48 * len(toks)) and (ws >= max(0.0, first_speech - 0.12))
+        raw_ws, we = float(w["s"]), float(w["e"])
+        ws = _deglue_word_start(raw_ws, we, env, hop_s)
+        dur = max(0.0, we - ws)
+        valid = (dur >= 0.035 * len(toks)) and (dur <= 0.48 * len(toks)) and (ws >= max(0.0, first_speech - 0.10))
         tot_w = sum(t["weight"] for t in toks)
         cur = ws
         for t in toks:
@@ -428,35 +461,63 @@ def align_cues_in_beat(
             t_start = gt_times[last_a][1] or first_speech
             _fill_range(last_a + 1, n_gt, t_start, max(t_start + 0.05, last_speech))
 
-    # 5. Assemble cue boundaries: snap split points to valley AND trim internal breath silence!
+    # 5. Assemble cue boundaries: lock EVERY cue's [s, e] to exact physical speech onset/offset!
+    # Never collapse two cues separated by a breath pause onto one midpoint (which caused early subtitles!).
     raw_bounds: list[tuple[float, float]] = []
     for ci, (u0, u1) in enumerate(cue_spans):
         cs = gt_times[u0][0] if u0 < u1 else first_speech
         ce = gt_times[u1 - 1][1] if u0 < u1 else last_speech
         raw_bounds.append((cs or first_speech, ce or last_speech))
 
-    # First find monotonic split boundaries snapped to quiet RMS valleys
-    splits: list[float] = [max(0.0, first_speech - 0.015)]
+    # Find monotonic separator points centered in the deepest quiet valley between prev_end and next_start
+    splits: list[float] = [max(0.0, first_speech)]
     for ci in range(len(cues) - 1):
-        # Prefer actual gap center between raw_bounds[ci][1] and raw_bounds[ci+1][0]
-        mid = 0.5 * (raw_bounds[ci][1] + raw_bounds[ci + 1][0])
-        snapped = _snap_to_valley(mid, env, hop_s, window_s=0.14)
-        snapped = max(splits[-1] + 0.20, min(last_speech - 0.20 * (len(cues) - 1 - ci), snapped))
+        prev_e = raw_bounds[ci][1]
+        next_s = raw_bounds[ci + 1][0]
+        # Search for quietest valley across [min(prev_e, next_s)-0.08, max(prev_e, next_s)+0.08]
+        v_lo = max(0, int(max(0.0, min(prev_e, next_s) - 0.08) / hop_s))
+        v_hi = min(len(env) - 1, int((max(prev_e, next_s) + 0.08) / hop_s))
+        if v_hi >= v_lo and env:
+            # Prefer the CENTER of the longest quiet run (<0.012) inside [v_lo, v_hi]
+            best_run_len, best_run_mid = 0, int(round(0.5 * (prev_e + next_s) / hop_s))
+            k = v_lo
+            while k <= v_hi:
+                if env[k] < 0.012:
+                    r0 = k
+                    while k <= v_hi and env[k] < 0.012:
+                        k += 1
+                    rlen = k - r0
+                    if rlen > best_run_len:
+                        best_run_len = rlen
+                        best_run_mid = (r0 + k - 1) // 2
+                else:
+                    k += 1
+            if best_run_len >= 2:
+                snapped = round(best_run_mid * hop_s, 3)
+            else:
+                snapped = _snap_to_valley(0.5 * (prev_e + next_s), env, hop_s, window_s=0.10)
+        else:
+            snapped = round(0.5 * (prev_e + next_s), 3)
+        snapped = max(splits[-1] + 0.18, min(last_speech - 0.18 * (len(cues) - 1 - ci), snapped))
         splits.append(snapped)
-    splits.append(last_speech + 0.035)
+    splits.append(last_speech + 0.03)
 
-    # Trim dead breath-pause silence on BOTH edges of every cue using the clean beat RMS envelope
-    # so cue.s locks onto the exact millisecond speech actually starts (0ms early-start drift!)
-    speech_thresh = 0.012
+    # Lock each cue's start strictly to the first sustained active speech frame (>=0.015) AFTER splits[ci]
+    # (zero early lead -> subtitle NEVER flashes during breath silence before the narrator speaks!)
+    speech_thresh = 0.015
     aligned: list[dict[str, Any]] = []
     for ci, c in enumerate(cues):
         lo_t, hi_t = splits[ci], splits[ci + 1]
         lo_i = max(0, int(lo_t / hop_s))
         hi_i = min(len(env) - 1, int(hi_t / hop_s))
-        first_act = next((k for k in range(lo_i, hi_i + 1) if env[k] >= speech_thresh), lo_i)
+        first_act = next(
+            (k for k in range(lo_i, hi_i + 1)
+             if env[k] >= speech_thresh and (k == hi_i or env[k + 1] >= 0.012)),
+            lo_i,
+        )
         last_act = next((k for k in range(hi_i, lo_i - 1, -1) if env[k] >= speech_thresh), hi_i)
-        s_rel = round(max(lo_t, first_act * hop_s - 0.015), 3)
-        e_rel = round(min(hi_t - (0.01 if ci < len(cues) - 1 else 0.0), (last_act + 1) * hop_s + 0.035), 3)
+        s_rel = round(max(lo_t, first_act * hop_s), 3)
+        e_rel = round(min(hi_t - (0.01 if ci < len(cues) - 1 else 0.0), (last_act + 1) * hop_s + 0.025), 3)
         if e_rel <= s_rel + 0.14:
             s_rel = round(lo_t, 3)
             e_rel = round(max(s_rel + 0.15, hi_t - (0.01 if ci < len(cues) - 1 else 0.0)), 3)
